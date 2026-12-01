@@ -37,6 +37,10 @@ def run(args: list[str], what: str, partial: Path | None = None) -> subprocess.C
                             errors="replace", stdin=subprocess.DEVNULL)
     except OSError as e:
         raise MediaError(f"Couldn't start ffmpeg to {what}: {e}") from e
+    except BaseException:  # Ctrl-C mid-write: don't leave a half-written file in the library
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+        raise
     if cp.returncode != 0:
         if partial is not None:
             partial.unlink(missing_ok=True)

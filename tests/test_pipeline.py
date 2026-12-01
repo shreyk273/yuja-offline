@@ -144,3 +144,26 @@ def test_one_refused_video_does_not_stop_the_batch(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_transcribe_all", lambda jobs, opt, report: None)
     report = pipeline.run(FakeYuJa(), [pipeline.Target(i) for i in (1, 2, 3)], pipeline.Options(library=tmp_path))
     assert fetched == [1, 3] and [f[0] for f in report.failed] == ["2"]
+
+
+def test_transcribe_all_prepares_ahead_and_reports(tmp_path, monkeypatch):
+    from yuja_offline import transcribe as asr
+    from yuja_offline.captions import Word
+    from yuja_offline.library import CourseFolder
+
+    folder = CourseFolder(tmp_path / "C")
+    jobs = []
+    for pid in (1, 2):
+        name = folder.name(pid, f"Lecture {pid}", "2026-01-0{pid}")
+        mp4 = folder.file(name, ".mp4")
+        media.run(["-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5:duration=3", "-f", "lavfi", "-i",
+                   "sine=frequency=300:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                   str(mp4)], "make")
+        folder.update(pid, media=mp4.name, has_video=True, audio="ok")
+        jobs.append(pipeline.Job(pipeline.Target(pid), folder, name, mp4, f"Lecture {pid}", "", "ok"))
+    monkeypatch.setattr(asr, "default_engine", lambda: "fake")
+    monkeypatch.setattr(asr, "transcribe", lambda wav, **kw: ([Word(0.2, 0.6, "Hi.")], {"engine": "fake"}))
+    report = pipeline.Report()
+    pipeline._transcribe_all(jobs, pipeline.Options(library=tmp_path), report)
+    assert report.transcribed == [j.name for j in jobs] and not report.failed
+    assert all(folder.entry(pid)["transcript"] == "done" for pid in (1, 2))

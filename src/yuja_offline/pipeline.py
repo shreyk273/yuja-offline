@@ -369,7 +369,8 @@ def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:
         ui.warn(asr.unavailable_reason())
         return
     # The next lecture is prepared (slides on the Neural Engine, audio by ffmpeg) while this one is transcribed.
-    with ThreadPoolExecutor(max_workers=1) as ocr:
+    ocr = ThreadPoolExecutor(max_workers=1)
+    try:
         pending: dict[int, Future] = {}
         for i, job in enumerate(todo):
             for k in (i, i + 1):
@@ -384,3 +385,5 @@ def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:
                 _fail(report, job.name, YujaOfflineError("ran out of memory; close other apps and run again"))
             except Exception as e:
                 _fail(report, job.name, e)
+    finally:  # on Ctrl-C, don't start preparing lectures that will never be transcribed
+        ocr.shutdown(wait=False, cancel_futures=True)

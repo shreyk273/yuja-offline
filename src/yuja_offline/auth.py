@@ -96,7 +96,8 @@ def find_site(text: str) -> str:
 # --------------------------------------------------------------------------- browser
 def _install_chromium() -> None:
     print("Setting up a browser for sign-in (one-time download, about 150 MB)…", flush=True)
-    cp = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], capture_output=True, text=True)
+    cp = subprocess.run([sys.executable, "-I", "-m", "playwright", "install", "chromium"], capture_output=True,
+                        text=True, stdin=subprocess.DEVNULL)
     if cp.returncode != 0:
         raise YujaOfflineError("Couldn't download the sign-in browser. Check your internet connection, or install "
                                "Google Chrome, then run `yuja login` again.")

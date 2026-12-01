@@ -123,19 +123,21 @@ def get(
     opt = pipeline.Options(library=(out or default_library()).expanduser(), video=not audio_only,
                            all_angles=not main_angle, transcribe=transcript, context=context, redo=redo)
     plan: list[pipeline.Target] = []
+    unresolved = 0
     for t in targets:
         try:
             plan += _resolve(yj, t, pick, last, since, opt)
         except YujaError as e:
             ui.warn(f"{escape(t)}: {escape(str(e))}")
-    _run_plan(yj, plan, opt)
+            unresolved += 1
+    _run_plan(yj, plan, opt, unresolved)
 
 
-def _run_plan(yj: YuJa, plan: list[pipeline.Target], opt: pipeline.Options) -> None:
+def _run_plan(yj: YuJa, plan: list[pipeline.Target], opt: pipeline.Options, unresolved: int = 0) -> None:
     with exclusive_run():
         report = pipeline.run(yj, plan, opt)
     interactive.summary(report)
-    if report.failed:
+    if report.failed or unresolved:
         raise typer.Exit(1)
 
 
@@ -259,6 +261,7 @@ def sync(
     listed = {str(c.node_pid): c for c in yj.courses()}
     opt = pipeline.Options(library=default_library(), video=not audio_only, transcribe=_want_transcript(transcript))
     plan: list[pipeline.Target] = []
+    unresolved = 0
     for pid, label in follows.items():
         if pid not in listed:
             ui.warn(f"{escape(label)} is no longer in your YuJa course list; skipping "
@@ -268,7 +271,8 @@ def sync(
             plan += course_targets(yj, listed[pid], "new", None, None, opt)
         except YujaError as e:
             ui.warn(f"{escape(label)}: {escape(str(e))}")
-    _run_plan(yj, plan, opt)
+            unresolved += 1
+    _run_plan(yj, plan, opt, unresolved)
 
 
 def _want_transcript(asked: bool | None) -> bool:
@@ -296,7 +300,7 @@ def doctor() -> None:
     import subprocess
 
     try:
-        cp = subprocess.run([sys.executable, "-m", "playwright", "--version"], capture_output=True, text=True,
+        cp = subprocess.run([sys.executable, "-I", "-m", "playwright", "--version"], capture_output=True, text=True,
                             timeout=60, stdin=subprocess.DEVNULL)
         row(cp.returncode == 0, "sign-in browser driver", cp.stdout.strip() if cp.returncode == 0 else
             "can't start on this macOS; sign-in won't work (macOS 13.5 or newer recommended)")
