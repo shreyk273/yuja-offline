@@ -19,7 +19,9 @@ from pathlib import Path
 
 from rich.markup import escape
 
-from . import __version__, captions, markdown, media, slides as slides_mod, transcribe as asr, ui
+from . import __version__, captions, markdown, media, ui
+from . import slides as slides_mod
+from . import transcribe as asr
 from .download import download, download_hls
 from .errors import LinkExpired, NotAVideo, NotSignedIn, YujaOfflineError
 from .library import CourseFolder, safe_name, transcript_finished, write_text_atomic
@@ -76,9 +78,13 @@ def course_folder(library: Path, course: Course | None) -> CourseFolder:
 def _choose(streams: list[Stream], opt: Options) -> list[Stream]:
     audio = [s for s in streams if s.audio_only]
     video = [s for s in streams if not s.audio_only]
-    if not opt.video:
-        return audio[:1] or video[:1]  # no mic stream: the first angle carries the sound
-    return audio[:1] + (video if opt.all_angles else video[:1])
+    voiced = [s for s in video if s.has_audio]  # cameras that record their own sound
+    if not opt.video:  # just the sound: the mic, else a camera that has sound
+        return audio[:1] or voiced[:1] or video[:1]
+    angles = video if opt.all_angles else video[:1]
+    if not audio and voiced and not any(s.has_audio for s in angles):
+        angles = angles + voiced[:1]  # keep the only source of sound
+    return audio[:1] + angles
 
 
 def _download_streams(yj: YuJa, v: Video, opt: Options, work: Path) -> list[tuple[Stream, Path]]:
@@ -93,7 +99,7 @@ def _download_streams(yj: YuJa, v: Video, opt: Options, work: Path) -> list[tupl
                 label = "audio" if s.audio_only else f"video {sum(not x.audio_only for x in wanted[:i + 1])}"
                 if s.is_hls:
                     with ui.status(f"downloading {label}…"):
-                        download_hls(s.url, dest)
+                        download_hls(s.url, dest, float(v.duration))
                 else:
                     with ui.transfer(label) as update:
                         download(s.url, dest, on_progress=update)
@@ -105,6 +111,21 @@ def _download_streams(yj: YuJa, v: Video, opt: Options, work: Path) -> list[tupl
             fresh = {s.index: s for s in yj.streams(v)}  # signed links last ~24 h: get new ones, then resume
             wanted = [fresh.get(s.index, s) for s in wanted]
     raise AssertionError("unreachable")
+
+
+def _order_angles(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info]) -> list[tuple[Stream, Path]]:
+    """Audio first, then the angle most likely to show the slides (players default to the first video track)."""
+    audio = [f for f in files if not infos[f[1]].video]
+    video = [f for f in files if infos[f[1]].video]
+    if len(video) > 1:
+        def score(f: tuple[Stream, Path]) -> tuple[bool, int]:
+            try:
+                text = slides_mod.text_amount(f[1]) if slides_mod.available() else 0
+            except Exception:
+                text = 0
+            return f[0].screen, text
+        video.sort(key=score, reverse=True)
+    return audio + video
 
 
 def _pick_audio(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info], duration: float
@@ -138,9 +159,10 @@ def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
         write_text_atomic(folder.file(name, ".yuja.srt"), srt)
 
     infos = {p: media.probe(p) for _, p in files}
+    files = _order_angles(files, infos)
     duration = float(v.duration) or max((i.duration for i in infos.values()), default=0.0)
     audio_from, audio = _pick_audio(files, infos, duration)
-    has_video = any(infos[p].video for _, p in files)
+    has_video = opt.video and any(infos[p].video for _, p in files)
     out = folder.file(name, ".mp4" if has_video else ".m4a")
     need = sum(p.stat().st_size for _, p in files)
     if shutil.disk_usage(folder.path).free < need + 200_000_000:
@@ -148,7 +170,7 @@ def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
     n_audio = sum(s.audio_only for s, _ in files)
     with ui.status(f"saving {escape(out.name)}…"):
         media.mux([media.Input(p, s.offset_ms, "Lecture audio" if s.audio_only else f"Angle {k}")
-                   for k, (s, p) in enumerate(files, start=1 - n_audio)], out, audio_from)
+                   for k, (s, p) in enumerate(files, start=1 - n_audio)], out, audio_from, video=has_video)
         had_transcript = e.get("transcript") == "done" or e.get("transcribed")
         if had_transcript and has_video and folder.file(name, ".srt").exists():
             media.embed_subtitles(out, folder.file(name, ".srt"))  # keep an earlier transcript with the new video
@@ -210,8 +232,10 @@ def transcribe_file(src: Path, work: Path, context: str) -> tuple[list, dict]:
     t0 = time.time()
     with ui.fraction("transcribing") as update:
         words, meta = asr.transcribe(wav, context=context, on_progress=update)
-    meta = {**meta, "seconds": round(time.time() - t0, 1), "model": str(meta.get("model", "")).split("/")[-1]}
-    return words, meta
+    kept = asr_guard.drop_in_silence(words, media.silences(src))  # hallucinations on dead air
+    meta = {**meta, "seconds": round(time.time() - t0, 1), "model": str(meta.get("model", "")).split("/")[-1],
+            "dropped_in_silence": len(words) - len(kept)}
+    return kept, meta
 
 
 def transcribe_job(job: Job, slides: list, opt: Options) -> None:
@@ -254,6 +278,14 @@ def _fail(report: Report, label: str, e: BaseException) -> None:
     report.failed.append((label, msg))
 
 
+def _renew(yj: YuJa) -> bool:
+    try:
+        yj.ensure_signed_in()
+        return True
+    except NotSignedIn:
+        return False
+
+
 def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
     report = Report()
     jobs: list[Job] = []
@@ -275,14 +307,10 @@ def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
                 report.saved.append(job.media_file.name)
                 if job.audio == "silent":
                     report.silent.append(job.media_file.name)
-            except NotSignedIn as e:
-                if attempt == 0:
-                    try:
-                        yj.ensure_signed_in()  # silent renewal, then retry this lecture
-                        continue
-                    except NotSignedIn as e2:
-                        e = e2
-                signed_out = e
+            except NotSignedIn as err:
+                if attempt == 0 and _renew(yj):
+                    continue  # signed in again silently: retry this lecture
+                signed_out = err
             except NotAVideo:
                 folder.update(t.video_pid, not_video=True, title=t.label)
                 report.skipped += 1

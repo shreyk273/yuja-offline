@@ -13,13 +13,14 @@ import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated
 
 import typer
 from rich.markup import escape
 from rich.table import Table
 
-from . import __version__, auth, interactive, media, pipeline, slides, transcribe as asr, ui
+from . import __version__, auth, interactive, media, pipeline, slides, ui
+from . import transcribe as asr
 from .errors import NotSignedIn, YujaError, YujaOfflineError
 from .paths import data_dir, default_library, load_config, log_path, save_config
 from .yuja import YuJa, parse_video_url
@@ -45,14 +46,17 @@ def _client() -> YuJa:
     return yj
 
 
-def _date(value: Optional[str]) -> Optional[str]:
-    if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-        raise typer.BadParameter("use YYYY-MM-DD")
+def _date(value: str | None) -> str | None:
+    if value:
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError:
+            raise typer.BadParameter("use a real date like 2026-10-01") from None
     return value
 
 
 @app.command()
-def login(site: Annotated[Optional[str], typer.Argument(
+def login(site: Annotated[str | None, typer.Argument(
         help="Your school's YuJa address, e.g. yourschool.yuja.com or media.yourschool.edu")] = None) -> None:
     """Sign in once in a browser window (SSO / Duo as usual)."""
     cfg = load_config()
@@ -69,7 +73,7 @@ def logout() -> None:
 
 
 @app.command()
-def courses(term: Annotated[Optional[str], typer.Option(help="Only terms containing this, e.g. '2026 Fall'")] = None
+def courses(term: Annotated[str | None, typer.Option(help="Only terms containing this, e.g. '2026 Fall'")] = None
             ) -> None:
     """List your course channels, most recently active first."""
     rows = _client().courses()
@@ -103,14 +107,14 @@ def lectures(course: Annotated[str, typer.Argument(help="Course code (e.g. 'BIOH
 def get(
     targets: Annotated[list[str], typer.Argument(help="Course codes (e.g. 'BIOH1') and/or video links")],
     pick: Annotated[str, typer.Option(help="Which lectures of each course: all, new, 'last 3', '1,4,6-9'")] = "all",
-    out: Annotated[Optional[Path], typer.Option("--out", "-o", help="Library folder (default ~/Movies/YuJa)")] = None,
+    out: Annotated[Path | None, typer.Option("--out", "-o", help="Library folder (default ~/Movies/YuJa)")] = None,
     audio_only: Annotated[bool, typer.Option("--audio-only", help="Keep only the audio (small files)")] = False,
     main_angle: Annotated[bool, typer.Option("--main-angle", help="Only the first camera/screen angle")] = False,
-    transcript: Annotated[Optional[bool], typer.Option(
+    transcript: Annotated[bool | None, typer.Option(
         "--transcribe/--no-transcribe", help="Make transcripts (default: yes where supported)")] = None,
     context: Annotated[str, typer.Option(help="Extra jargon to bias the transcript, e.g. 'Dijkstra, amortized'")] = "",
-    last: Annotated[Optional[int], typer.Option(min=1, help="Only the N most recent lectures of each course")] = None,
-    since: Annotated[Optional[str], typer.Option(callback=_date, help="Only lectures from YYYY-MM-DD on")] = None,
+    last: Annotated[int | None, typer.Option(min=1, help="Only the N most recent lectures of each course")] = None,
+    since: Annotated[str | None, typer.Option(callback=_date, help="Only lectures from YYYY-MM-DD on")] = None,
     redo: Annotated[bool, typer.Option(help="Download/transcribe again even if already done")] = False,
 ) -> None:
     """Download lectures (every camera/screen angle + audio in one file) and transcribe them."""
@@ -133,7 +137,7 @@ def get(
     interactive.summary(pipeline.run(yj, plan, opt))
 
 
-def _resolve(yj: YuJa, target: str, pick: str, last: Optional[int], since: Optional[str], library: Path
+def _resolve(yj: YuJa, target: str, pick: str, last: int | None, since: str | None, library: Path
              ) -> list[pipeline.Target]:
     t = target.strip()
     if t.isdigit() and len(t) >= 6:
@@ -224,7 +228,7 @@ def unfollow(course: Annotated[str, typer.Argument(help="Course code as shown by
 @app.command()
 def sync(
     audio_only: Annotated[bool, typer.Option("--audio-only")] = False,
-    transcript: Annotated[Optional[bool], typer.Option("--transcribe/--no-transcribe")] = None,
+    transcript: Annotated[bool | None, typer.Option("--transcribe/--no-transcribe")] = None,
 ) -> None:
     """Fetch (and transcribe) new lectures in every course you follow."""
     follows = load_config().get("follow", {})
@@ -306,15 +310,14 @@ def main() -> None:
     except (KeyboardInterrupt, EOFError):
         ui.info("\nStopped. Run the same command again to pick up where it left off.")
         sys.exit(130)
-    except Exception as e:  # click usage errors are handled below; anything else is a bug
-        import click
-
-        if isinstance(e, click.exceptions.ClickException):
-            e.show()
-            sys.exit(e.exit_code)
-        if isinstance(e, click.exceptions.Abort):
+    except Exception as e:
+        # Usage errors (typer bundles its own click, so match by shape rather than class).
+        if type(e).__name__ == "Abort":
             ui.info("\nStopped.")
             sys.exit(130)
+        if callable(getattr(e, "show", None)) and isinstance(getattr(e, "exit_code", None), int):
+            e.show()
+            sys.exit(e.exit_code)
         log.exception("unexpected error")
         ui.error(escape(f"Something unexpected went wrong ({type(e).__name__}: {e})."))
         ui.info(f"Details were saved to {log_path()}. Running the command again usually resumes fine.")

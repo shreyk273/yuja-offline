@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
@@ -37,6 +37,8 @@ class Stream:
     url: str
     offset_ms: int
     is_hls: bool
+    has_audio: bool = False  # a camera/screen stream that carries its own sound
+    screen: bool = False  # YuJa marks screen captures (usually the slides)
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,7 @@ class Video:
             return m[1]
         try:
             t = datetime.fromisoformat(self.posted_utc.replace("Z", "+00:00"))
-            return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone().strftime("%Y-%m-%d")
+            return (t if t.tzinfo else t.replace(tzinfo=UTC)).astimezone().strftime("%Y-%m-%d")
         except ValueError:
             return ""
 
@@ -279,7 +281,8 @@ class YuJa:
                 url = src.get("fileURL") or src.get("cloudFrontURL") or ""
                 if urlparse(url).scheme == "https":  # never fetch lecture media over plain http
                     out.append(Stream(i, str(s.get("streamName") or key), bool(s.get("isAudioOnly")), url,
-                                      int(src.get("offset") or 0), "HLS" in str(key) or ".m3u8" in url.split("?")[0]))
+                                      int(src.get("offset") or 0), "HLS" in str(key) or ".m3u8" in url.split("?")[0],
+                                      bool(s.get("hasAudioCodec")), bool(s.get("isScreenCapture"))))
             if out:
                 return out
         raise YujaError(f"YuJa offers no downloadable streams for “{v.title}”.")

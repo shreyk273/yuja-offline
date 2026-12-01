@@ -10,8 +10,9 @@ from rich.markup import escape
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from . import auth, pipeline, transcribe as asr, ui
-from .errors import NotSignedIn, YujaError
+from . import auth, pipeline, ui
+from . import transcribe as asr
+from .errors import NotSignedIn, YujaError, YujaOfflineError
 from .paths import default_library, load_config
 from .yuja import Course, YuJa, parse_video_url
 
@@ -50,10 +51,17 @@ def _ensure_login() -> YuJa:
             return yj
         except NotSignedIn:
             ui.info("Your YuJa sign-in has expired; let's sign in again.")
-    site = cfg.get("base_url") or Prompt.ask(
-        "What's your school's YuJa address? [dim](what you see in the browser while watching a lecture, "
-        "e.g. yourschool.yuja.com)[/]")
-    base = auth.sign_in(site)
+    site = cfg.get("base_url")
+    while True:
+        site = site or Prompt.ask(
+            "What's your school's YuJa address? [dim](what you see in the browser while watching a lecture, "
+            "e.g. yourschool.yuja.com)[/]")
+        try:
+            base = auth.sign_in(site)
+            break
+        except YujaOfflineError as e:
+            ui.warn(escape(str(e)))
+            site = None
     ui.ok(f"Signed in to {escape(base)}")
     return YuJa(base)
 

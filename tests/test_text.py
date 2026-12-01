@@ -107,7 +107,9 @@ def test_dropped_speech_and_surgery():
     db, floor = g.speech_frames(audio, sr)
     regions = g.dropped_speech(words, db, floor, 30.0)
     assert len(regions) == 1 and regions[0].start == 2 and regions[0].end == 25
-    filled = g.insert(words, regions[0], [Word(1.5, 1.9, "dup"), Word(12, 13, "found")])
-    assert [w.text for w in filled] == ["hello", "found", "bye"]
+    found = [Word(1.5, 1.9, "dup"), Word(12, 13, "real"), Word(13, 14, "words"), Word(14, 15, "here")]
+    assert [w.text for w in g.insert(words, regions[0], found)] == ["hello", "real", "words", "here", "bye"]
+    assert g.insert(words, regions[0], [Word(12, 13, "Okay.")]) == words  # a pause, not dropped speech
+    assert g.has_speech(db, floor, 10, 20) and not g.has_speech(db, floor, 21, 29)
     replaced = g.splice(words, g.Region(0, 10, "echo"), [Word(3, 4, "new")])
     assert [w.text for w in replaced] == ["new", "bye"]

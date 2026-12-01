@@ -96,9 +96,12 @@ def transcribe(wav: Path, context: str, on_progress: ProgressFn | None = None) -
 
     repairs = []
     for i, region in enumerate(sorted(regions, key=lambda r: r.start)):
-        a, b = int(region.start * SAMPLE_RATE), int(region.end * SAMPLE_RATE)
-        redo = decode(audio[a:b], "")
-        new = guard.scrub(_words(redo, offset=region.start), guard.Echo(""))
+        if region.reason != "gap" and not guard.has_speech(db, floor, region.start, region.end):
+            new = []  # echo/loop over silence: nothing was said, and re-decoding would invent something
+        else:
+            a, b = int(region.start * SAMPLE_RATE), int(region.end * SAMPLE_RATE)
+            redo = decode(audio[a:b], "")
+            new = guard.scrub(_words(redo, offset=region.start), guard.Echo(""))
         before = sum(region.start <= w.start < region.end for w in words)
         words = guard.insert(words, region, new) if region.reason == "gap" else guard.splice(words, region, new)
         after = sum(region.start <= w.start < region.end for w in words)

@@ -48,6 +48,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch):
+    monkeypatch.setattr(dl, "BACKOFF", (0, 0))
+
+
 @pytest.fixture
 def server(monkeypatch):
     monkeypatch.setattr(dl, "CHUNK", 1024 * 1024)
@@ -73,7 +78,7 @@ def test_resume_skips_finished_chunks(server, tmp_path):
     dest = tmp_path / "f.mp4"
     part = tmp_path / "f.mp4.part"
     part.write_bytes(BLOB[: 3 * dl.CHUNK] + b"\0" * (len(BLOB) - 3 * dl.CHUNK))
-    (tmp_path / "f.mp4.part.json").write_text('{"total": %d, "done": [0, 1, 2]}' % len(BLOB))
+    (tmp_path / "f.mp4.part.json").write_text(f'{{"total": {len(BLOB)}, "chunk": {dl.CHUNK}, "done": [0, 1, 2]}}')
     dl.download(server, dest)
     assert dest.read_bytes() == BLOB
     assert Handler.calls == 1 + (len(BLOB) + dl.CHUNK - 1) // dl.CHUNK - 3  # probe + missing chunks only
@@ -88,3 +93,17 @@ def test_expired_link(server, tmp_path):
 def test_unreachable(tmp_path):
     with pytest.raises(YujaOfflineError):
         dl.download("http://127.0.0.1:9/nothing", tmp_path / "f.mp4")
+
+
+def test_stale_state_is_not_trusted(server, tmp_path):
+    Handler.mode = "ranged"
+    (tmp_path / "f.mp4.part").write_bytes(b"short")  # wrong size: the recorded chunks can't be trusted
+    (tmp_path / "f.mp4.part.json").write_text(f'{{"total": {len(BLOB)}, "chunk": {dl.CHUNK}, "done": [0, 1]}}')
+    assert dl.download(server, tmp_path / "f.mp4").read_bytes() == BLOB
+
+
+def test_gone(server, tmp_path, monkeypatch):
+    Handler.mode = "expired"
+    monkeypatch.setattr(Handler, "do_GET", lambda self: (self.send_response(404), self.end_headers()))
+    with pytest.raises(YujaOfflineError, match="no longer has"):
+        dl.download(server, tmp_path / "f.mp4")

@@ -3,17 +3,21 @@
 Files are fetched as 16 MB byte ranges over several connections and written in
 place. A small ``.part.json`` sidecar records finished ranges, so an interrupted
 download (Ctrl-C, sleep, dropped Wi-Fi, an expired link) resumes where it stopped.
+Transient failures back off and retry for about two minutes before giving up.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import random
 import shutil
 import threading
+import time
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Callable
+from urllib.parse import urljoin
 
 import httpx
 
@@ -23,142 +27,197 @@ from .errors import LinkExpired, YujaOfflineError
 
 CHUNK = 16 * 1024 * 1024
 CONNECTIONS = 8
+BACKOFF = (1, 2, 4, 8, 16, 30, 30)  # seconds between retries of a transient failure (~1.5 min)
 Progress = Callable[[int, int], None]
+
+
+class _Stopped(Exception):
+    pass
+
+
+def _client() -> httpx.Client:
+    return httpx.Client(headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}, follow_redirects=True,
+                        timeout=httpx.Timeout(60, connect=20))
+
+
+def _check(r: httpx.Response) -> None:
+    if r.status_code in (401, 403):
+        raise LinkExpired("signed link expired")
+    if r.status_code in (404, 410):
+        raise YujaOfflineError("YuJa no longer has this stream; try again later.")
+    if r.status_code in (408, 429) or r.status_code >= 500:
+        raise httpx.HTTPStatusError(f"HTTP {r.status_code}", request=r.request, response=r)
+    if r.status_code >= 400:
+        raise YujaOfflineError(f"Download refused (HTTP {r.status_code}).")
+
+
+def _retrying(fn, stop: threading.Event | None = None):
+    """Run ``fn`` with backoff on network errors and 408/429/5xx; other errors pass straight through."""
+    for delay in (*BACKOFF, None):
+        try:
+            return fn()
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            if delay is None:
+                raise
+            time.sleep(delay + random.random())
+            if stop is not None and stop.is_set():
+                raise _Stopped() from None
+    raise AssertionError("unreachable")
+
+
+def _probe(client: httpx.Client, url: str) -> tuple[int | None, bool]:
+    """(total size, server honours byte ranges). Never reads a full body."""
+    def go():
+        with client.stream("GET", url, headers={"Range": "bytes=0-0"}) as r:
+            _check(r)
+            cr = r.headers.get("content-range", "")
+            if r.status_code == 206 and cr.startswith("bytes 0-0/") and cr.rsplit("/", 1)[1].isdigit():
+                return int(cr.rsplit("/", 1)[1]), True
+            length = r.headers.get("content-length", "")
+            return (int(length) if length.isdigit() else None), False
+    return _retrying(go)
 
 
 def _check_space(folder: Path, need: int) -> None:
     free = shutil.disk_usage(folder).free
-    if free < need + 200 * 1024 * 1024:
-        raise YujaOfflineError(f"Not enough disk space in {folder}: need {need / 1e9:.1f} GB, "
-                               f"{free / 1e9:.1f} GB free.")
-
-
-def _probe(client: httpx.Client, url: str) -> tuple[int | None, bool]:
-    """(total size, server honours byte ranges)."""
-    r = client.get(url, headers={"Range": "bytes=0-0"})
-    if r.status_code in (401, 403, 410):
-        raise LinkExpired(url)
-    r.raise_for_status()
-    cr = r.headers.get("content-range", "")
-    if r.status_code == 206 and "/" in cr and cr.rsplit("/", 1)[1].isdigit():
-        return int(cr.rsplit("/", 1)[1]), True
-    length = r.headers.get("content-length")
-    return (int(length) if length and length.isdigit() else None), False
-
-
-def _stream_whole(client: httpx.Client, url: str, part: Path, on_progress: Progress | None, total: int | None) -> None:
-    done = 0
-    with client.stream("GET", url) as r, open(part, "wb") as f:
-        if r.status_code in (401, 403, 410):
-            raise LinkExpired(url)
-        r.raise_for_status()
-        for b in r.iter_bytes(1 << 20):
-            f.write(b)
-            done += len(b)
-            if on_progress:
-                on_progress(done, total or done)
+    if free < need + 200_000_000:
+        raise YujaOfflineError(f"Not enough free disk space: need {need / 1e9:.1f} GB, {free / 1e9:.1f} GB free.")
 
 
 def download(url: str, dest: Path, *, on_progress: Progress | None = None) -> Path:
-    """Download ``url`` to ``dest`` (resuming if a previous attempt was interrupted)."""
+    """Download ``url`` to ``dest`` (resuming an earlier interrupted attempt)."""
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     state_path = dest.with_name(dest.name + ".part.json")
     try:
-        with httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=True,
-                          timeout=httpx.Timeout(60, connect=20)) as client:
+        with _client() as client:
             total, ranged = _probe(client, url)
             if total:
                 _check_space(dest.parent, total)
-            if not total or not ranged:
-                _stream_whole(client, url, part, on_progress, total)
-            else:
+            if total and ranged:
                 _ranged(client, url, part, state_path, total, on_progress)
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code in (401, 403, 410):
-            raise LinkExpired(url) from e
-        raise YujaOfflineError(f"Download failed (HTTP {e.response.status_code}). Run the command again to resume.") \
+            else:
+                _retrying(lambda: _whole(client, url, part, total, on_progress))
+    except (httpx.TransportError, httpx.HTTPStatusError) as e:
+        raise YujaOfflineError(f"Download interrupted ({type(e).__name__}). Run the same command again to resume.") \
             from e
-    except httpx.TransportError as e:
-        raise YujaOfflineError(f"Download interrupted ({type(e).__name__}). Run the command again to resume.") from e
     part.replace(dest)
     state_path.unlink(missing_ok=True)
     return dest
 
 
+def _whole(client: httpx.Client, url: str, part: Path, total: int | None, on_progress: Progress | None) -> None:
+    done = 0
+    with client.stream("GET", url) as r, open(part, "wb") as f:
+        _check(r)
+        for b in r.iter_raw(1 << 20):
+            f.write(b)
+            done += len(b)
+            if on_progress:
+                on_progress(done, total or done)
+    if total and done != total:
+        raise httpx.ReadError(f"got {done} of {total} bytes")
+
+
+def _load_state(state_path: Path, part: Path, total: int) -> dict:
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if state.get("total") == total and state.get("chunk") == CHUNK and part.exists() and part.stat().st_size == total:
+        return state
+    with open(part, "wb") as f:  # (re)create the file: nothing in it can be trusted any more
+        f.truncate(total)
+    return {"total": total, "chunk": CHUNK, "done": []}
+
+
 def _ranged(client: httpx.Client, url: str, part: Path, state_path: Path, total: int,
             on_progress: Progress | None) -> None:
-    try:
-        state = json.loads(state_path.read_text()) if state_path.exists() and part.exists() else {}
-    except ValueError:
-        state = {}
-    if state.get("total") != total or not part.exists() or part.stat().st_size != total:
-        state = {"total": total, "done": []}
-        with open(part, "wb") as f:
-            f.truncate(total)
+    state = _load_state(state_path, part, total)
     done: set[int] = set(state["done"])
-    n_chunks = (total + CHUNK - 1) // CHUNK
-    lock = threading.Lock()
+    lock, stop = threading.Lock(), threading.Event()
     got = [sum(min(CHUNK, total - i * CHUNK) for i in done)]
     if on_progress:
         on_progress(got[0], total)
-
     fd = os.open(part, os.O_RDWR)
+
+    def save() -> None:
+        state["done"] = sorted(done)
+        tmp = state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(state_path)
 
     def fetch(i: int) -> int:
         start, end = i * CHUNK, min(total, (i + 1) * CHUNK) - 1
-        for attempt in range(4):
+
+        def attempt() -> None:
             pos = start
             try:
                 with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}"}) as r:
-                    if r.status_code in (401, 403, 410):
-                        raise LinkExpired(url)
-                    if r.status_code != 206:  # a server that ignores Range would corrupt the file
-                        raise httpx.HTTPStatusError(f"expected 206, got {r.status_code}", request=r.request,
-                                                    response=r)
-                    for b in r.iter_bytes(1 << 20):
-                        b = b[: end + 1 - pos]
-                        os.pwrite(fd, b, pos)
-                        pos += len(b)
+                    _check(r)
+                    if r.status_code != 206 or not r.headers.get("content-range", "").startswith(
+                            f"bytes {start}-{end}/"):
+                        raise httpx.HTTPStatusError("server ignored the byte range", request=r.request, response=r)
+                    for b in r.iter_raw(1 << 20):
+                        if stop.is_set():
+                            raise _Stopped()
+                        view = memoryview(b)[: end + 1 - pos]
+                        while view:
+                            n = os.pwrite(fd, view, pos)
+                            pos, view = pos + n, view[n:]
                         with lock:
                             got[0] += len(b)
                             if on_progress:
-                                on_progress(got[0], total)
-                if pos == end + 1:
-                    return i
-                raise httpx.ReadError(f"short read on chunk {i}")
-            except (httpx.TransportError, httpx.HTTPStatusError):
+                                on_progress(min(got[0], total), total)
+                if pos != end + 1:
+                    raise httpx.ReadError(f"short read on chunk {i}")
+            except BaseException:
                 with lock:
-                    got[0] -= pos - start
-                if attempt == 3:
-                    raise
+                    got[0] -= pos - start  # this chunk will be fetched again
+                raise
+
+        _retrying(attempt, stop)
         return i
 
     pool = ThreadPoolExecutor(max_workers=CONNECTIONS)
     try:
-        futures = {pool.submit(fetch, i) for i in range(n_chunks) if i not in done}
+        futures = {pool.submit(fetch, i) for i in range((total + CHUNK - 1) // CHUNK) if i not in done}
         while futures:
             finished, futures = wait(futures, return_when=FIRST_COMPLETED)
             for f in finished:
                 done.add(f.result())  # re-raises the first failure
-            state["done"] = sorted(done)
-            tmp = state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(state))
-            tmp.replace(state_path)
+            save()
+    except BaseException:
+        stop.set()  # Ctrl-C or a failure: stop the other connections promptly
+        raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
         os.close(fd)
+        save()
 
 
-def download_hls(url: str, dest: Path) -> Path:
-    """Fallback for HLS-only media: ffmpeg pulls the playlist and remuxes it (no re-encode)."""
+def download_hls(url: str, dest: Path, expected_seconds: float) -> Path:
+    """Fallback for HLS-only media: the best-quality variant, remuxed by ffmpeg (no re-encode)."""
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
+    with _client() as client:
+        r = _retrying(lambda: client.get(url))
+        _check(r)
+        lines, best = r.text.splitlines(), (-1, url)
+        for k, line in enumerate(lines):  # master playlist: pick the highest BANDWIDTH variant
+            if line.startswith("#EXT-X-STREAM-INF") and k + 1 < len(lines):
+                bw = int(line.split("BANDWIDTH=")[1].split(",")[0]) if "BANDWIDTH=" in line else 0
+                if bw > best[0]:
+                    best = (bw, urljoin(str(r.url), lines[k + 1].strip()))
     tmp = dest.with_name(dest.stem + ".partial" + dest.suffix)
-    media.run(["-y", "-user_agent", USER_AGENT, "-i", url, "-map", "0", "-c", "copy", str(tmp)],
-              f"download {dest.name}")
+    media.run(["-y", "-user_agent", USER_AGENT, "-protocol_whitelist", "https,tls,tcp,crypto,file,data",
+               "-i", best[1], "-map", "0:v?", "-map", "0:a?", "-c", "copy", str(tmp)], f"download {dest.name}")
+    got = media.probe(tmp).duration
+    if expected_seconds and got < 0.98 * expected_seconds:  # ffmpeg skips failed segments silently
+        tmp.unlink(missing_ok=True)
+        raise YujaOfflineError("Parts of the stream failed to download. Run the same command again.")
     tmp.replace(dest)
     return dest

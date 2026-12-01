@@ -30,7 +30,9 @@ LOOP_MIN_TOKENS = 8
 ECHO_MIN_TOKENS = 5
 # Dropped speech: a stretch this long without words while the microphone shows speech.
 GAP_MIN_SECONDS = 6.0
-GAP_MIN_ACTIVE = 0.25  # fraction of 100 ms frames that rise clearly above the noise floor
+GAP_MIN_ACTIVE = 0.4  # fraction of 100 ms frames that rise clearly above the noise floor
+GAP_MIN_WORDS, GAP_MIN_RATE = 3, 0.4  # a gap repair must recover real speech, not "Okay." over a pause
+FILLERS = {"um", "uh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm", "okay", "ok", "so", "yeah", "right", "the"}
 SPEECH_ABOVE_FLOOR_DB = 15.0
 
 
@@ -184,10 +186,23 @@ def splice(words: list[Word], region: Region, new: list[Word]) -> list[Word]:
 
 
 def insert(words: list[Word], region: Region, new: list[Word]) -> list[Word]:
-    """Add words found in a gap, without touching the words around it."""
+    """Add words found in a gap, without touching the words around it.
+
+    Only when the re-decode recovered real speech: board-writing pauses with marker noise
+    otherwise come back as a lone "Okay." that was never dropped in the first place.
+    """
     pad = 0.2
     fresh = [w for w in new if region.start + pad <= w.start < region.end - pad]
+    real = [w for w in fresh if norm(w.text) not in FILLERS]
+    if len(real) < GAP_MIN_WORDS and len(real) < GAP_MIN_RATE * (region.end - region.start):
+        return words
     return sorted(words + fresh, key=lambda w: w.start)
+
+
+def has_speech(db, floor: float, start: float, end: float, min_active: float = 0.05) -> bool:
+    """Does the microphone show any speech at all in [start, end)? (Silence makes decoders hallucinate.)"""
+    seg = db[int(start * 10):int(end * 10)]
+    return bool(len(seg)) and float((seg > floor + SPEECH_ABOVE_FLOOR_DB).mean()) >= min_active
 
 
 def scrub(words: list[Word], echo: Echo) -> list[Word]:
@@ -199,3 +214,14 @@ def scrub(words: list[Word], echo: Echo) -> list[Word]:
     for start, n, k in loops(toks):
         drop.update(range(start + n, start + n * k))  # keep the first copy
     return [w for i, w in enumerate(words) if i not in drop]
+
+
+def drop_in_silence(words: list[Word], spans: list[tuple[float, float]], margin: float = 0.3) -> list[Word]:
+    """Remove words "heard" inside stretches where the microphone recorded near-total silence.
+
+    Decoders hallucinate on dead air (seen live during a class break); real speech can't be there.
+    """
+    if not spans:
+        return words
+    inner = [(a + margin, b - margin) for a, b in spans if b - a > 2 * margin]
+    return [w for w in words if not any(a <= w.start and w.end <= b for a, b in inner)]
