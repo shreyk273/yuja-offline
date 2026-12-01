@@ -1,0 +1,24 @@
+YuJa Offline: download your lectures to watch in any video player.
+
+INSTALL (once, about 2 minutes, needs internet)
+  1. Double-click "Install.command".
+     If macOS says it "cannot be opened" or "cannot verify" it:
+       - open the Terminal app (Applications > Utilities > Terminal),
+       - type:  bash   (then a space)
+       - drag "Install.command" from this folder into the Terminal window,
+       - press Return.
+     (Or: System Settings > Privacy & Security > scroll down > "Open Anyway".)
+  2. When it says "Done!", close the window.
+
+USE
+  Double-click "YuJa Offline" on your Desktop and answer the questions:
+  your school's YuJa address (what you see in the browser when you watch a lecture),
+  then sign in as usual in the window that opens, pick a course and which lectures.
+  Videos are saved in your Movies folder, in "YuJa".
+
+  Open them with any player (QuickTime, VLC, IINA). If a lecture has several camera
+  angles, VLC/IINA let you switch: Video > Video Track.
+
+TROUBLE?
+  In Terminal, type:  yuja doctor
+  It checks everything and says what to fix.

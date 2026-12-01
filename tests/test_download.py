@@ -1,0 +1,90 @@
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from yuja_offline import download as dl
+from yuja_offline.errors import LinkExpired, YujaOfflineError
+
+BLOB = bytes(range(256)) * 4096 * 9  # ~9 MB
+
+
+class Handler(BaseHTTPRequestHandler):
+    mode = "ranged"  # "ranged" | "ignore-range" | "expired" | "flaky"
+    calls = 0
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        cls = type(self)
+        cls.calls += 1
+        if cls.mode == "expired":
+            self.send_response(403)
+            self.end_headers()
+            return
+        rng = self.headers.get("Range")
+        if rng and cls.mode != "ignore-range":
+            a, b = rng.split("=")[1].split("-")
+            a, b = int(a), min(int(b), len(BLOB) - 1)
+            body = BLOB[a:b + 1]
+            if cls.mode == "flaky" and cls.calls % 3 == 0 and len(body) > 10:
+                body = body[: len(body) // 2]  # short read: client must retry
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {a}-{b}/{len(BLOB)}")
+                self.send_header("Content-Length", str(b - a + 1))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                self.connection.close()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {a}-{b}/{len(BLOB)}")
+        else:
+            body = BLOB
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def server(monkeypatch):
+    monkeypatch.setattr(dl, "CHUNK", 1024 * 1024)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    Handler.calls = 0
+    yield f"http://127.0.0.1:{srv.server_address[1]}/f.mp4"
+    srv.shutdown()
+
+
+@pytest.mark.parametrize("mode", ["ranged", "ignore-range", "flaky"])
+def test_download_modes(server, tmp_path, mode):
+    Handler.mode = mode
+    seen = []
+    out = dl.download(server, tmp_path / "f.mp4", on_progress=lambda d, t: seen.append((d, t)))
+    assert out.read_bytes() == BLOB
+    assert seen and seen[-1][0] == len(BLOB)
+    assert not list(tmp_path.glob("*.part*"))
+
+
+def test_resume_skips_finished_chunks(server, tmp_path):
+    Handler.mode = "ranged"
+    dest = tmp_path / "f.mp4"
+    part = tmp_path / "f.mp4.part"
+    part.write_bytes(BLOB[: 3 * dl.CHUNK] + b"\0" * (len(BLOB) - 3 * dl.CHUNK))
+    (tmp_path / "f.mp4.part.json").write_text('{"total": %d, "done": [0, 1, 2]}' % len(BLOB))
+    dl.download(server, dest)
+    assert dest.read_bytes() == BLOB
+    assert Handler.calls == 1 + (len(BLOB) + dl.CHUNK - 1) // dl.CHUNK - 3  # probe + missing chunks only
+
+
+def test_expired_link(server, tmp_path):
+    Handler.mode = "expired"
+    with pytest.raises(LinkExpired):
+        dl.download(server, tmp_path / "f.mp4")
+
+
+def test_unreachable(tmp_path):
+    with pytest.raises(YujaOfflineError):
+        dl.download("http://127.0.0.1:9/nothing", tmp_path / "f.mp4")

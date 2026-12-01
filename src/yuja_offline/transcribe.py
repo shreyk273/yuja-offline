@@ -1,110 +1,116 @@
-"""Local speech-to-text on Apple Silicon.
+"""Speech-to-text engines.
 
-Default engine: **Qwen3-ASR-1.7B** (MLX port ``mlx-qwen3-asr``), with the 0.6B
-model as a speculative-decoding draft for speed and Qwen3-ForcedAligner for
-word-level timestamps. It was the strongest open model on the Hugging Face Open
-ASR Leaderboard that fits in 16 GB (Nov 2026), handles punctuation/casing natively,
-and accepts a free-text *context* (course name, jargon) that biases it toward the
-right technical terms.
+Each engine is a module exposing ``transcribe(wav_path, context, on_progress)
+-> (list[Word], meta)`` where ``wav_path`` is a 16 kHz mono WAV, ``context`` a
+free-text vocabulary hint, and ``on_progress`` receives 0.0 … 1.0.
 
-Optional engine: ``parakeet`` (NVIDIA Parakeet-family model via ``mlx-audio``),
-much faster, no context prompt. Install with ``uv sync --extra parakeet``.
+* ``qwen3`` — Qwen3-ASR-1.7B on Apple Silicon via MLX (:mod:`.asr_mlx`).
+* ``qwen3-cuda`` — the same model on NVIDIA GPUs (:mod:`.asr_cuda`, if present).
 """
 
 from __future__ import annotations
 
 import difflib
+import importlib
+import importlib.util
+import platform
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Callable
 
 from .captions import Word
+from .errors import TranscriptionUnavailable
 
-QWEN_MODEL = "Qwen/Qwen3-ASR-1.7B"
-QWEN_DRAFT = "Qwen/Qwen3-ASR-0.6B"
-PARAKEET_MODEL = "FluidVoice-Labs/fluid-speech-pro-mlx"
+ProgressFn = Callable[[float], None]
 
-ProgressFn = Callable[[float], None]  # 0.0 … 1.0
+# name -> (module, requirement check)
+ENGINES: dict[str, tuple[str, Callable[[], bool]]] = {
+    "qwen3": (
+        "yuja_offline.asr_mlx",
+        lambda: sys.platform == "darwin" and platform.machine() == "arm64"
+        and importlib.util.find_spec("mlx_qwen3_asr") is not None,
+    ),
+    "qwen3-cuda": (
+        "yuja_offline.asr_cuda",
+        lambda: importlib.util.find_spec("yuja_offline.asr_cuda") is not None
+        and importlib.util.find_spec("torch") is not None,
+    ),
+}
 
 
+def available() -> list[str]:
+    out = []
+    for name, (_, ok) in ENGINES.items():
+        try:
+            if ok():
+                out.append(name)
+        except Exception:  # a broken optional install must never break the CLI
+            pass
+    return out
+
+
+def default_engine() -> str | None:
+    engines = available()
+    return engines[0] if engines else None
+
+
+def _rosetta() -> bool:
+    try:
+        return subprocess.run(["sysctl", "-n", "sysctl.proc_translated"], capture_output=True, text=True,
+                              timeout=5).stdout.strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def unavailable_reason() -> str:
+    if sys.platform == "darwin":
+        if platform.machine() != "arm64":
+            if _rosetta():
+                return ("yuja-offline was installed for Intel (Rosetta). Run install.sh again from a normal "
+                        "Terminal to get transcription; downloading still works.")
+            return "Transcription needs an Apple Silicon Mac (M1 or newer); downloading still works."
+        if int((platform.mac_ver()[0] or "0").split(".")[0]) < 14:
+            return "Transcription needs macOS 14 (Sonoma) or newer; downloading still works."
+    return "No speech engine is installed on this computer; downloading still works."
+
+
+def transcribe(wav: Path, *, engine: str | None = None, context: str = "",
+               on_progress: ProgressFn | None = None) -> tuple[list[Word], dict]:
+    name = engine or default_engine()
+    if name is None or name not in available():
+        raise TranscriptionUnavailable(
+            unavailable_reason() if name is None or name not in ENGINES else f"The {name!r} engine can't run here.")
+    module = importlib.import_module(ENGINES[name][0])
+    return module.transcribe(wav, context, on_progress)
+
+
+# --------------------------------------------------------------------------- punctuation
 def _norm(t: str) -> str:
     return re.sub(r"[^\w]", "", t.lower())
 
 
 def restore_punctuation(aligned: list[Word], text: str) -> list[Word]:
-    """Aligners emit bare words; copy punctuation/casing back from the decoded text."""
+    """Aligners return bare words; copy punctuation and casing back from the decoded text.
+
+    Words are matched in order. Where the aligner tokenised differently (e.g. "s-t"
+    vs "s", "t"), the block keeps the aligner's words but inherits the trailing
+    punctuation and leading capital of the decoded text, so sentence boundaries survive.
+    """
     tokens = text.split()
     a = [_norm(w.text) for w in aligned]
     b = [_norm(t) for t in tokens]
     out = [Word(w.start, w.end, w.text) for w in aligned]
-    sm = difflib.SequenceMatcher(a=a, b=b, autojunk=False)
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "equal":
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
+        if tag == "equal" or (tag == "replace" and i2 - i1 == j2 - j1):
             for k in range(i2 - i1):
                 out[i1 + k].text = tokens[j1 + k]
-        elif tag == "replace" and (i2 - i1) == (j2 - j1):
-            for k in range(i2 - i1):
-                out[i1 + k].text = tokens[j1 + k]
-    return [w for w in out if w.text.strip()]
-
-
-def _qwen(audio: Path, context: str, on_progress: ProgressFn | None) -> tuple[list[Word], dict]:
-    from mlx_qwen3_asr import transcribe
-
-    def cb(ev: dict) -> None:
-        if on_progress and "progress" in ev:
-            on_progress(float(ev["progress"]))
-
-    r = transcribe(
-        str(audio),
-        model=QWEN_MODEL,
-        draft_model=QWEN_DRAFT,
-        language="English",
-        context=context,
-        return_timestamps=True,
-        on_progress=cb,
-    )
-    aligned = [Word(float(s["start"]), float(s["end"]), str(s["text"]).strip()) for s in (r.segments or [])]
-    words = restore_punctuation(aligned, r.text)
-    return words, {"engine": "qwen3-asr", "model": QWEN_MODEL, "draft": QWEN_DRAFT, "context": context}
-
-
-def _parakeet(audio: Path, context: str, on_progress: ProgressFn | None) -> tuple[list[Word], dict]:
-    try:
-        from mlx_audio.stt import load
-    except ImportError as e:  # pragma: no cover
-        raise SystemExit("The parakeet engine needs:  uv sync --extra parakeet") from e
-    model = load(PARAKEET_MODEL)
-    r = model.generate(str(audio), chunk_duration=30, overlap_duration=2)
-    words: list[Word] = []
-    for s in r.sentences:
-        toks = getattr(s, "tokens", None) or []
-        # Merge sub-word tokens into words (a token starting with a space begins a new word).
-        cur: Word | None = None
-        for t in toks:
-            txt = t.text
-            if cur is None or txt.startswith(" "):
-                if cur:
-                    words.append(cur)
-                cur = Word(float(t.start), float(t.end), txt.strip())
-            else:
-                cur.text += txt
-                cur.end = float(t.end)
-        if cur:
-            words.append(cur)
-        if not toks:
-            words.append(Word(float(s.start), float(s.end), s.text.strip()))
-    if on_progress:
-        on_progress(1.0)
-    return words, {"engine": "parakeet", "model": PARAKEET_MODEL}
-
-
-ENGINES = {"qwen3": _qwen, "parakeet": _parakeet}
-
-
-def transcribe(
-    audio: Path, *, engine: str = "qwen3", context: str = "", on_progress: ProgressFn | None = None
-) -> tuple[list[Word], dict]:
-    if engine not in ENGINES:
-        raise SystemExit(f"Unknown engine {engine!r}; choose from {', '.join(ENGINES)}")
-    return ENGINES[engine](audio, context, on_progress)
+        elif tag == "replace":
+            first, last = tokens[j1], tokens[j2 - 1]
+            if first[:1].isupper():
+                out[i1].text = out[i1].text[:1].upper() + out[i1].text[1:]
+            tail = re.search(r"[.,;:?!…]+$", last)
+            if tail and not out[i2 - 1].text.endswith(tail.group()):
+                out[i2 - 1].text += tail.group()
+    return [w for w in out if w.text.strip() and w.end >= w.start]

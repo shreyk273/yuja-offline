@@ -1,0 +1,201 @@
+"""Engine-agnostic guards against the typical failures of LLM-style ASR decoders.
+
+Qwen3-ASR (and Whisper-like models) occasionally:
+
+* **echo the context prompt** on silent or ambiguous audio
+  (seen live: "BIOH1-01 Introduction to Biology" x11 during a class break);
+* **loop** on an n-gram until the token budget runs out;
+* **stop early** inside a chunk, silently dropping real speech.
+
+An engine transcribes once, asks :func:`suspicious` about each chunk and
+:func:`dropped_speech` about the whole result, re-decodes those regions without
+the context, and splices the new words in with :func:`splice` / :func:`insert`.
+:func:`scrub` is a last line of defence that runs on every transcript.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from .captions import Word
+
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+
+# A repeated n-gram is a hallucinated loop only when the repeated material is long:
+# "I I I I" or "we can we can we can" are real stutters and are left alone.
+LOOP_MIN_REPEATS = 3
+LOOP_MIN_TOKENS = 8
+# An echo is a run of the context copied in order across at least two of its terms.
+ECHO_MIN_TOKENS = 5
+# Dropped speech: a stretch this long without words while the microphone shows speech.
+GAP_MIN_SECONDS = 6.0
+GAP_MIN_ACTIVE = 0.25  # fraction of 100 ms frames that rise clearly above the noise floor
+SPEECH_ABOVE_FLOOR_DB = 15.0
+
+
+@dataclass(frozen=True)
+class Region:
+    start: float
+    end: float
+    reason: str  # "echo" | "loop" | "truncated" | "gap"
+
+
+def norm(word: str) -> str:
+    """One comparable token per spoken word: "BIOH1-01" -> "bioH101", "Karger's" -> "kargers"."""
+    return _NON_ALNUM.sub("", word.lower())
+
+
+def tokens(text: str) -> list[str]:
+    return [t for t in map(norm, text.split()) if t]
+
+
+# --------------------------------------------------------------------------- echo
+class Echo:
+    """Recognises the context string being parroted back."""
+
+    def __init__(self, context: str) -> None:
+        terms = [tokens(t) for t in re.split(r"[.,;:\n]+", context or "")]
+        self.terms = [t for t in terms if t]
+        self.seq = [tok for t in self.terms for tok in t]
+        self.term_of = [i for i, t in enumerate(self.terms) for _ in t]
+        # Identifier-like tokens (e.g. "bioH101") are never spoken that way.
+        self.codes = {t for t in self.seq if re.search(r"\d", t) and re.search(r"[a-z]", t) and len(t) >= 5}
+
+    def spans(self, toks: list[str]) -> list[tuple[int, int]]:
+        """[start, end) token spans of ``toks`` that copy the context."""
+        if not self.seq or not toks:
+            return []
+        hits: list[tuple[int, int]] = [(i, i + 1) for i, t in enumerate(toks) if t in self.codes]
+        # Longest common substrings with the context that cross a term boundary.
+        prev = [0] * (len(self.seq) + 1)
+        best_end: dict[int, tuple[int, int]] = {}
+        for i in range(1, len(toks) + 1):
+            cur = [0] * (len(self.seq) + 1)
+            for j in range(1, len(self.seq) + 1):
+                if toks[i - 1] == self.seq[j - 1]:
+                    cur[j] = prev[j - 1] + 1
+                    n = cur[j]
+                    if n >= ECHO_MIN_TOKENS and self.term_of[j - 1] != self.term_of[j - n]:
+                        best_end[i] = max(best_end.get(i, (0, 0)), (n, j))
+            prev = cur
+        hits += [(i - n, i) for i, (n, _) in best_end.items()]
+        # A multi-word term repeated back-to-back ("introduction to biology introduction to biology").
+        for term in self.terms:
+            n = len(term)
+            if n < 2:
+                continue
+            i = 0
+            while i + 2 * n <= len(toks):
+                if toks[i:i + n] == term and toks[i + n:i + 2 * n] == term:
+                    j = i + n
+                    while toks[j:j + n] == term:
+                        j += n
+                    hits.append((i, j))
+                    i = j
+                else:
+                    i += 1
+        return _merge(hits)
+
+    def found_in(self, text: str) -> bool:
+        return bool(self.spans(tokens(text)))
+
+
+def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+# --------------------------------------------------------------------------- loops
+def loops(toks: list[str]) -> list[tuple[int, int, int]]:
+    """(start, n, repeats) for each hallucination-length n-gram loop."""
+    found, i = [], 0
+    while i < len(toks):
+        hit = None
+        for n in range(1, 13):
+            if i + LOOP_MIN_REPEATS * n > len(toks):
+                break
+            gram, k = toks[i:i + n], 1
+            while toks[i + k * n:i + (k + 1) * n] == gram:
+                k += 1
+            if k >= LOOP_MIN_REPEATS and n * k >= LOOP_MIN_TOKENS:
+                hit = (i, n, k)
+                break
+        if hit:
+            found.append(hit)
+            i += hit[1] * hit[2]
+        else:
+            i += 1
+    return found
+
+
+# --------------------------------------------------------------------------- per chunk
+def suspicious(text: str, finish_reason: str | None, echo: Echo) -> str | None:
+    """Why a decoded chunk should be redone without context (None if it looks fine)."""
+    if finish_reason == "length":
+        return "truncated"
+    toks = tokens(text)
+    if echo.spans(toks):
+        return "echo"
+    if loops(toks):
+        return "loop"
+    return None
+
+
+# --------------------------------------------------------------------------- dropped speech
+def speech_frames(samples, sample_rate: int):
+    """Per-100 ms loudness (dB) and the recording's noise floor."""
+    import numpy as np
+
+    hop = max(1, sample_rate // 10)
+    n = len(samples) // hop
+    if n == 0:
+        return np.zeros(0), 0.0
+    frames = np.asarray(samples[: n * hop], dtype=np.float32).reshape(n, hop)
+    db = 10 * np.log10((frames.astype(np.float64) ** 2).mean(axis=1) + 1e-12)
+    return db, float(np.percentile(db, 10))
+
+
+def dropped_speech(words: list[Word], db, floor: float, duration: float) -> list[Region]:
+    """Long stretches with no words although the microphone clearly picked up speech."""
+    if len(db) == 0:
+        return []
+    edges = [0.0] + [t for w in words for t in (w.start, w.end)] + [duration]
+    out = []
+    for a, b in zip(edges[::2], edges[1::2]):
+        if b - a < GAP_MIN_SECONDS:
+            continue
+        seg = db[int(a * 10):int(b * 10)]
+        if len(seg) and float((seg > floor + SPEECH_ABOVE_FLOOR_DB).mean()) >= GAP_MIN_ACTIVE:
+            out.append(Region(a, b, "gap"))
+    return out
+
+
+# --------------------------------------------------------------------------- word surgery
+def splice(words: list[Word], region: Region, new: list[Word]) -> list[Word]:
+    """Replace the words that start inside ``region`` with ``new``."""
+    keep = [w for w in words if not (region.start <= w.start < region.end)]
+    return sorted(keep + [w for w in new if region.start <= w.start < region.end], key=lambda w: w.start)
+
+
+def insert(words: list[Word], region: Region, new: list[Word]) -> list[Word]:
+    """Add words found in a gap, without touching the words around it."""
+    pad = 0.2
+    fresh = [w for w in new if region.start + pad <= w.start < region.end - pad]
+    return sorted(words + fresh, key=lambda w: w.start)
+
+
+def scrub(words: list[Word], echo: Echo) -> list[Word]:
+    """Remove any remaining context echoes and collapse hallucinated loops."""
+    toks = [norm(w.text) for w in words]
+    drop: set[int] = set()
+    for s, e in echo.spans(toks):
+        drop.update(range(s, e))
+    for start, n, k in loops(toks):
+        drop.update(range(start + n, start + n * k))  # keep the first copy
+    return [w for i, w in enumerate(words) if i not in drop]

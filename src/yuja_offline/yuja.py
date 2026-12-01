@@ -1,169 +1,190 @@
-"""Minimal client for the (undocumented) YuJa Lumina web API.
-
-Everything here mirrors what YuJa's own web player does after you sign in:
+"""Minimal client for the (undocumented) YuJa web API, as used by YuJa's own player.
 
 * ``VideoListNodeChildrenJSON``  list a folder: course channels, lectures, sub-folders
 * ``VideoJSON``                  one video's metadata + a short-lived ``contentToken``
 * ``VideoSource``                signed CloudFront URLs for each recorded stream
-                                 (mic audio, camera / screen / doc-cam video)
-* ``CaptionFile/<key>.srt``      YuJa's own auto-captions (kept for comparison)
+                                 (lecture mic, camera / screen / document-camera angles)
+* ``CaptionFile/<key>.srt``      YuJa's own captions (kept for comparison)
 
-Only content your account can already watch is reachable; there is no DRM on
-these streams, and nothing here bypasses access checks.
+Only content your account can already watch is reachable: the calls carry your
+own session, and nothing here bypasses YuJa's access checks.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 
 from . import auth
+from .errors import NotAVideo, NotSignedIn, YujaError
 from .paths import load_config, save_config
 
 XHR = {"X-Requested-With": "XMLHttpRequest"}
 FORM = {**XHR, "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
+RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
-class YujaError(RuntimeError):
-    pass
-
-
-class NotSignedIn(YujaError):
-    pass
-
-
-@dataclass
+@dataclass(frozen=True)
 class Stream:
+    index: int  # position in YuJa's list: the stable identity (names can repeat or be missing)
     name: str
     audio_only: bool
     url: str
     offset_ms: int
     is_hls: bool
-    has_audio: bool  # a video stream that also carries sound
-    screen: bool
-
-    @property
-    def kind(self) -> str:
-        return "audio" if self.audio_only else "video"
 
 
-@dataclass
+@dataclass(frozen=True)
 class Video:
     video_pid: int
     node_pid: int | None
+    auth_code: int | None
     title: str
-    description: str
     posted_utc: str
     duration: int
     video_link: str
     content_token: str
     caption_link: str | None
-    raw: dict = field(repr=False, default_factory=dict)
 
     @property
     def date(self) -> str:
-        return (self.posted_utc or "")[:10]
+        """Lecture day: the YYYY-MM-DD in the title if there is one, else the local posting day."""
+        if m := re.search(r"\b(20\d\d-\d\d-\d\d)\b", self.title):
+            return m[1]
+        try:
+            t = datetime.fromisoformat(self.posted_utc.replace("Z", "+00:00"))
+            return (t if t.tzinfo else t.replace(tzinfo=timezone.utc)).astimezone().strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Course:
     node_pid: int
     title: str
     code: str
     term: str
     name: str
-    last_modified: int | None
+    last_modified: int
 
     @property
-    def folder_name(self) -> str:
-        return safe_name(f"{self.code} {self.term} - {self.name}" if self.code else self.title)
+    def label(self) -> str:
+        return f"{self.code} {self.term} - {self.name}" if self.code else self.title
 
 
-@dataclass
+@dataclass(frozen=True)
 class Lecture:
     video_pid: int
     node_pid: int
     title: str
-    folder: str  # sub-folder path inside the course ("" for top level)
-
-
-def safe_name(s: str, limit: int = 150) -> str:
-    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", s)
-    s = re.sub(r"\s+", " ", s).strip(" .")
-    return s[:limit] or "untitled"
+    folder: str = ""  # sub-folder inside the course, "" at top level
+    raw: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def parse_video_url(url: str) -> tuple[int, int | None, int | None]:
-    """(videoPID, nodePID, authCode) from any YuJa video link (incl. LMS/Canvas wrappers)."""
-    if url.isdigit():
-        return int(url), None, None
+    """(videoPID, nodePID, authCode) from any YuJa video link, including Canvas/LMS wrappers."""
+    url = url.strip().strip("<>\"'")
     for _ in range(3):  # unwrap LMSEntry.jsp?redirectURL=... style links
         q = parse_qs(urlparse(url).query)
-        inner = q.get("redirectURL") or q.get("redirectUrl")
-        if inner and "v=" in unquote(inner[0]):
+        inner = q.get("redirectURL") or q.get("redirectUrl") or q.get("redirect")
+        if inner and ("v=" in unquote(inner[0]) or "video=" in unquote(inner[0])):
             url = unquote(inner[0])
-            continue
-        break
+        else:
+            break
     q = parse_qs(urlparse(url).query)
     v = q.get("v") or q.get("video") or q.get("videoPID")
-    if not v:
-        raise YujaError(f"Can't find a video id (v=…) in {url!r}")
-    node = q.get("node") or q.get("videoListNodePID")
-    a = q.get("a")
-    return int(v[0]), int(node[0]) if node else None, int(a[0]) if a else None
+    if not v or not v[0].isdigit():
+        raise YujaError("That doesn't look like a YuJa video link. Open the video in YuJa and copy the "
+                        "address from the browser (it contains “?v=”).")
+
+    def num(key: str) -> int | None:
+        x = q.get(key)
+        return int(x[0]) if x and x[0].isdigit() else None
+
+    return int(v[0]), num("node") or num("videoListNodePID"), num("a")
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def _code_tokens(s: str) -> list[str]:
+    """"BIOH1-01" / "bioH1" / "BIOH1" -> ["cse", "201", ...]."""
+    return re.findall(r"[a-z]+|\d+", s.lower())
 
 
 class YuJa:
-    def __init__(self, base_url: str | None = None):
+    def __init__(self, base_url: str | None = None) -> None:
         cfg = load_config()
         self.base = (base_url or cfg.get("base_url") or "").rstrip("/")
         if not self.base:
-            raise SystemExit("No YuJa site configured. Run:  yuja login https://<your-school-yuja-site>")
+            raise YujaError("No YuJa site set up yet. Run:  yuja login")
         self.http = auth.client(self.base)
 
-    # ---- session -------------------------------------------------------
+    # ---- transport -------------------------------------------------------
+    def _request(self, method: str, path: str, **kw) -> httpx.Response:
+        for attempt in range(4):
+            try:
+                r = self.http.request(method, path, **kw)
+            except httpx.TransportError as e:
+                if attempt == 3:
+                    raise YujaError(f"Can't reach {urlparse(self.base).hostname} ({type(e).__name__}). "
+                                    "Check your internet connection and try again.") from e
+            else:
+                if r.status_code not in RETRY_STATUS or attempt == 3:
+                    return r
+            time.sleep(1.5 * 2 ** attempt)
+        raise AssertionError("unreachable")
+
+    def _json(self, r: httpx.Response):
+        if r.status_code in (401, 403):
+            raise NotSignedIn()
+        if r.status_code >= 400:
+            raise YujaError(f"YuJa answered {r.status_code} for {urlparse(str(r.url)).path}. Try again later.")
+        try:
+            data = r.json()
+        except ValueError:
+            if "<html" in r.text[:2000].lower():
+                raise NotSignedIn() from None  # YuJa serves its login page to signed-out requests
+            raise YujaError(f"Unexpected answer from YuJa ({urlparse(str(r.url)).path}).") from None
+        if isinstance(data, dict) and data.get("reason") == "PortalAuthReq":
+            raise NotSignedIn()
+        return data
+
+    def get_json(self, path: str, **params):
+        return self._json(self._request("GET", path, params=params, headers=XHR))
+
+    # ---- session ---------------------------------------------------------
     def signed_in(self) -> bool:
-        r = self.http.get(auth.SESSION_PROBE, headers=XHR)
+        r = self._request("GET", auth.SESSION_PROBE, headers=XHR)
         return r.status_code == 200 and auth.looks_signed_in(r.text)
 
     def ensure_signed_in(self) -> None:
         if self.signed_in():
             return
-        # Try to renew silently with the saved browser profile (works while SSO is alive).
-        if auth.refresh(self.base):
+        from . import ui
+
+        with ui.status("renewing your YuJa session…"):
+            renewed = auth.refresh(self.base)  # silent while the school's SSO session is still alive
+        if renewed:
             self.http = auth.client(self.base)
             if self.signed_in():
                 return
-        raise NotSignedIn("Your YuJa session expired. Run:  yuja login")
+        raise NotSignedIn("Your YuJa session has expired. Run:  yuja login")
 
-    def _json(self, r: httpx.Response) -> dict:
-        r.raise_for_status()
-        try:
-            j = r.json()
-        except ValueError as e:
-            raise YujaError(f"Unexpected response from {r.url}: {r.text[:200]}") from e
-        if isinstance(j, dict) and j.get("reason") == "PortalAuthReq":
-            raise NotSignedIn("Your YuJa session expired. Run:  yuja login")
-        return j
-
-    # ---- folders / courses --------------------------------------------
+    # ---- folders / courses -------------------------------------------------
     def children(self, node_pid: int) -> list[dict]:
-        r = self.http.get(
-            "/P/Data/VideoListNodeChildrenJSON",
-            params={
-                "videoListNodePID": node_pid,
-                "getUserInfoJSON": "true",
-                "searchTerm": "",
-                "limitResults": "",
-                "quickLoad": "false",
-                "sortType": "",
-            },
-            headers=XHR,
-        )
-        return self._json(r).get("data") or []
+        data = self.get_json("/P/Data/VideoListNodeChildrenJSON", videoListNodePID=node_pid, getUserInfoJSON="true",
+                             searchTerm="", limitResults="", quickLoad="false", sortType="")
+        if isinstance(data, dict) and data.get("success") is False:
+            raise YujaError(f"YuJa won't list this folder: {data.get('reason') or 'access denied'}.")
+        items = data.get("data") if isinstance(data, dict) else None
+        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
 
     def course_root(self) -> int:
         cfg = load_config()
@@ -171,130 +192,104 @@ class YuJa:
             return int(cfg["course_root_node"])
         inst = cfg.get("institution_pid")
         if not inst:
-            raise YujaError("Don't know your institution's course list yet. Run `yuja login` once more.")
-        root = self._json(
-            self.http.get("/P/Data/InstitutionVideoListNodeRootJSON", params={"institutionPID": inst}, headers=XHR)
-        )["data"]["videoListNodePID"]
+            raise YujaError("YuJa didn't reveal your school's course list during sign-in. Run `yuja login` again, "
+                            "or download by pasting a video link:  yuja get <link>")
+        data = self.get_json("/P/Data/InstitutionVideoListNodeRootJSON", institutionPID=inst)
+        root = (data.get("data") or {}).get("videoListNodePID") if isinstance(data, dict) else None
+        if not root:
+            raise YujaError("Couldn't open your school's course list on YuJa.")
         for n in self.children(root):
-            if n.get("siblingKey") == "MediaChannel":
-                cfg["course_root_node"] = n["videoListNodePID"]
+            if n.get("siblingKey") == "MediaChannel" or n.get("title") == "Course Channels":
+                cfg["course_root_node"] = int(n["videoListNodePID"])
                 save_config(cfg)
-                return n["videoListNodePID"]
-        raise YujaError("Couldn't find the 'Course Channels' folder.")
+                return cfg["course_root_node"]
+        raise YujaError("Couldn't find “Course Channels” on your school's YuJa.")
 
     def courses(self) -> list[Course]:
-        out = []
-        for n in self.children(self.course_root()):
-            out.append(
-                Course(
-                    node_pid=n["videoListNodePID"],
-                    title=n.get("title") or "",
-                    code=n.get("classCode") or "",
-                    term=n.get("term") or "",
-                    name=n.get("className") or n.get("title") or "",
-                    last_modified=n.get("contentsLastModifiedTimestamp"),
-                )
-            )
-        return out
+        out = [Course(int(n["videoListNodePID"]), n.get("title") or "", n.get("classCode") or "", n.get("term") or "",
+                      n.get("className") or n.get("title") or "", int(n.get("contentsLastModifiedTimestamp") or 0))
+               for n in self.children(self.course_root()) if n.get("videoListNodePID")]
+        return sorted(out, key=lambda c: c.last_modified, reverse=True)
 
     def find_course(self, query: str) -> Course:
+        courses = self.courses()
         if query.isdigit():
-            for c in self.courses():
+            for c in courses:
                 if c.node_pid == int(query):
                     return c
-        norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())  # noqa: E731
-        q = norm(query)
-        matches = [c for c in self.courses() if q in norm(c.title) or q in norm(c.code + c.name)]
-        if not matches:
-            raise YujaError(f"No course matches {query!r}. Try `yuja courses`.")
-        # Prefer the most recently active channel (e.g. this quarter's offering).
-        matches.sort(key=lambda c: c.last_modified or 0, reverse=True)
-        return matches[0]
+        q, qt = _norm(query), _code_tokens(query)
+        if not q:
+            raise YujaError("Tell me which course, e.g.  yuja get \"BIOH1\"")
+        ranked = []
+        for c in courses:  # code tokens match (BIOH != BIOH1) > words in the title; then most recent
+            ct = _code_tokens(c.code)
+            score = 3 if ct and ct[:len(qt)] == qt else 1 if q in _norm(f"{c.code} {c.name} {c.title}") else 0
+            if score:
+                ranked.append((score, c.last_modified, c))
+        if not ranked:
+            raise YujaError(f"No course matches “{query}”. See your courses with:  yuja courses")
+        return max(ranked, key=lambda x: (x[0], x[1]))[2]
 
-    def lectures(self, node_pid: int, _folder: str = "") -> list[Lecture]:
+    def lectures(self, node_pid: int, _folder: str = "", _depth: int = 0) -> list[Lecture]:
         out: list[Lecture] = []
         for n in self.children(node_pid):
-            if n.get("isDeleted") or n.get("hidden"):
+            if n.get("isDeleted") or n.get("isAncestorDeleted") or n.get("hidden"):
                 continue
             if n.get("videoPID"):
-                out.append(Lecture(n["videoPID"], n["videoListNodePID"], n.get("title") or "", _folder))
-            elif not n.get("classNode"):
+                out.append(Lecture(int(n["videoPID"]), int(n["videoListNodePID"]), n.get("title") or "", _folder, n))
+            elif not n.get("classNode") and _depth < 4 and n.get("videoListNodePID"):
                 sub = f"{_folder}/{n.get('title')}" if _folder else (n.get("title") or "")
-                out += self.lectures(n["videoListNodePID"], safe_name(sub))
-        return out
+                out += self.lectures(int(n["videoListNodePID"]), sub, _depth + 1)
+        # YuJa lists in "publish" order (instructors often publish in batches); video ids are
+        # assigned when a recording is made, so they give the true chronological order.
+        return sorted(out, key=lambda lec: lec.video_pid) if _depth == 0 else out
 
-    # ---- one video -----------------------------------------------------
+    # ---- one video ---------------------------------------------------------
     def video(self, video_pid: int, node_pid: int | None = None, auth_code: int | None = None) -> Video:
         data = {"video": video_pid}
         if node_pid:
             data["node"] = node_pid
         if auth_code:
             data["a"] = auth_code
-        j = self._json(self.http.post("/P/Data/VideoJSON", data=data, headers=FORM))
-        if not j.get("success"):
-            raise YujaError(f"YuJa refused video {video_pid}: {j.get('reason')}")
+        j = self._json(self._request("POST", "/P/Data/VideoJSON", data=data, headers=FORM))
+        if not isinstance(j, dict) or not j.get("success") or not isinstance(j.get("video"), dict):
+            reason = j.get("reason") if isinstance(j, dict) else None
+            if reason and "Direct Link" in reason:
+                raise YujaError("YuJa needs the full link for this video. Open it in YuJa and copy the address "
+                                "from the browser (it contains “node=” or “a=”).")
+            raise YujaError(f"YuJa won't open video {video_pid}: {reason or 'no details given'}.")
         v = j["video"]
-        return Video(
-            video_pid=video_pid,
-            node_pid=node_pid,
-            title=v.get("videoTitle") or v.get("description") or str(video_pid),
-            description=v.get("description") or "",
-            posted_utc=v.get("postedUTC") or "",
-            duration=int(v.get("duration") or 0),
-            video_link=v["videoLink"],
-            content_token=j.get("contentToken") or "",
-            caption_link=v.get("captionFileLink") or None,
-            raw=v,
-        )
+        if not v.get("videoLink"):
+            raise NotAVideo(f"“{v.get('videoTitle') or video_pid}” is not a recording (document, link or quiz).")
+        return Video(video_pid, node_pid, auth_code, (v.get("videoTitle") or v.get("description") or str(video_pid)),
+                     v.get("postedUTC") or "", int(v.get("duration") or 0), v["videoLink"],
+                     j.get("contentToken") or "", v.get("captionFileLink") or None)
 
     def streams(self, v: Video) -> list[Stream]:
-        """Signed URLs for every recorded stream. Prefers original MP4s; falls back to HLS."""
+        """Signed URLs for every recorded stream: original MP4s if offered, else HLS."""
         for mp4_only in ("true", "false"):
-            j = self._json(
-                self.http.get(
-                    "/P/Data/VideoSource",
-                    params={
-                        "video": v.video_link,
-                        "videoPID": v.video_pid,
-                        "videoListNodePID": v.node_pid or "",
-                        "mp4Only": mp4_only,
-                        "useCookie": "false",
-                        "trackingClassPID": "",
-                        "includeThumbnails": "false",
-                        "contentToken": v.content_token,
-                    },
-                    headers=XHR,
-                )
-            )
+            j = self.get_json("/P/Data/VideoSource", video=v.video_link, videoPID=v.video_pid,
+                              videoListNodePID=v.node_pid or "", mp4Only=mp4_only, useCookie="false",
+                              trackingClassPID="", includeThumbnails="false", contentToken=v.content_token)
             out = []
-            for s in j.get("streams") or []:
+            for i, s in enumerate((j.get("streams") or []) if isinstance(j, dict) else []):
                 srcs = s.get("typeAndVideoSourceMap") or {}
-                # MP4 / AUDIO = original files; *HLS = segmented fallback.
                 key = next((k for k in ("MP4", "AUDIO") if k in srcs), None) or next(iter(srcs), None)
-                if not key:
-                    continue
-                src = srcs[key]
-                url = src.get("fileURL") or src.get("cloudFrontURL")
-                if not url:
-                    continue
-                out.append(
-                    Stream(
-                        name=s.get("streamName") or key,
-                        audio_only=bool(s.get("isAudioOnly")),
-                        url=url,
-                        offset_ms=int(src.get("offset") or 0),
-                        is_hls="HLS" in key or ".m3u8" in url.split("?")[0],
-                        has_audio=bool(s.get("hasAudioCodec")),
-                        screen=bool(s.get("isScreenCapture")),
-                    )
-                )
+                src = srcs.get(key) or {}
+                url = src.get("fileURL") or src.get("cloudFrontURL") or ""
+                if urlparse(url).scheme == "https":  # never fetch lecture media over plain http
+                    out.append(Stream(i, str(s.get("streamName") or key), bool(s.get("isAudioOnly")), url,
+                                      int(src.get("offset") or 0), "HLS" in str(key) or ".m3u8" in url.split("?")[0]))
             if out:
                 return out
-        raise YujaError(f"No playable streams for {v.title!r}.")
+        raise YujaError(f"YuJa offers no downloadable streams for “{v.title}”.")
 
     def captions(self, v: Video) -> str | None:
+        """YuJa's own captions, or None. Never raises: they are only kept for comparison."""
         if not v.caption_link:
             return None
-        r = self.http.get(v.caption_link, params={"contentToken": v.content_token})
-        text = r.text if r.status_code == 200 else ""
-        return text if "-->" in text else None
+        try:
+            r = self._request("GET", v.caption_link, params={"contentToken": v.content_token})
+        except YujaError:
+            return None
+        return r.text if r.status_code == 200 and "-->" in r.text else None

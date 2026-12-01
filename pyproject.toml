@@ -1,20 +1,21 @@
 [project]
 name = "yuja-offline"
-version = "0.1.0"
+version = "1.0.0"
 description = "Download your YuJa lecture recordings for offline viewing and re-transcribe them locally with state-of-the-art open speech models."
-authors = [
-    { name = "Shreyansh", email = "189843244+shreyk273@users.noreply.github.com" }
-]
+authors = [{ name = "Shreyansh" }]
 requires-python = ">=3.12"
 license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
 dependencies = [
-    "httpx>=0.29.0",
-    "mlx-qwen3-asr>=0.4.4 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "httpx>=0.28,<1",
+    "imageio-ffmpeg>=0.6",
+    # Transcription: Apple Silicon on macOS 14+ only (MLX has no wheels elsewhere); downloads work everywhere.
+    "mlx-qwen3-asr>=0.4.4,<0.5 ; platform_machine == 'arm64' and sys_platform == 'darwin' and platform_release >= '23'",
     "playwright>=1.65.2",
     "pyobjc-framework-vision>=13.1 ; sys_platform == 'darwin'",
-    "rich>=15.0.0",
-    "typer>=0.29.3",
+    "rich>=14,<16",
+    "typer>=0.20,<1",
 ]
 
 [project.scripts]
@@ -29,5 +30,6 @@ dev = [
     "pytest>=9.2.0",
 ]
 
-[project.optional-dependencies]
-parakeet = ["mlx-audio>=0.3; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

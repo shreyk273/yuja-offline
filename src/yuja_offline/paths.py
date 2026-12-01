@@ -1,42 +1,59 @@
-"""Where the tool keeps its own state (never inside the git repo)."""
+"""Where the tool keeps its own state (never inside the git repo or the lecture library)."""
 
 from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 APP = "yuja-offline"
 
 
 def data_dir() -> Path:
-    """~/Library/Application Support/yuja-offline on macOS, XDG elsewhere."""
+    """~/Library/Application Support/yuja-offline on macOS, XDG elsewhere. Holds your session: mode 700."""
     if env := os.environ.get("YUJA_OFFLINE_HOME"):
         d = Path(env).expanduser()
-    elif (mac := Path.home() / "Library" / "Application Support").is_dir():
-        d = mac / APP
+    elif sys.platform == "darwin":
+        d = Path.home() / "Library" / "Application Support" / APP
     else:
         d = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)  # holds your session cookies
+    if not d.exists():
+        d.mkdir(parents=True, mode=0o700)
     return d
 
 
-def config_path() -> Path:
+def log_path() -> Path:
+    if sys.platform == "darwin":
+        d = Path.home() / "Library" / "Logs"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{APP}.log"
+    return data_dir() / f"{APP}.log"
+
+
+def _config_path() -> Path:
     return data_dir() / "config.json"
 
 
 def load_config() -> dict:
-    p = config_path()
-    return json.loads(p.read_text()) if p.exists() else {}
+    try:
+        data = json.loads(_config_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def save_config(cfg: dict) -> None:
-    p = config_path()
-    p.write_text(json.dumps(cfg, indent=2))
-    os.chmod(p, 0o600)
+    path = _config_path()
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, path)
 
 
 def default_library() -> Path:
-    """Where downloaded lectures go unless --out is given."""
-    return Path(load_config().get("library", Path.home() / "Movies" / "YuJa")).expanduser()
+    """Where lectures go unless --out is given: ~/Movies/YuJa on a Mac, ~/Videos/YuJa elsewhere."""
+    if lib := load_config().get("library"):
+        return Path(lib).expanduser()
+    return Path.home() / ("Movies" if sys.platform == "darwin" else "Videos") / "YuJa"

@@ -1,244 +1,323 @@
-"""Download → merge → transcribe, for one lecture at a time."""
+"""Download → merge → (slides + transcript), lecture by lecture.
+
+Everything after the merge works from the merged file, so subtitles and slide
+times match exactly what you watch, and the raw per-stream downloads can be
+deleted straight away. One bad lecture never stops the batch: its error is
+reported and logged, and the next run continues where this one stopped
+(finished lectures are skipped, partial downloads resume).
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import time
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from rich.console import Console
-from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn, TransferSpeedColumn
+from rich.markup import escape
 
-from . import captions, media, slides as slides_mod
-from .download import LinkExpired, download, download_hls
-from .transcribe import transcribe
-from .yuja import Course, Stream, Video, YuJa, safe_name
+from . import __version__, captions, markdown, media, slides as slides_mod, transcribe as asr, ui
+from .download import download, download_hls
+from .errors import LinkExpired, NotAVideo, NotSignedIn, YujaOfflineError
+from .library import CourseFolder, safe_name, transcript_finished, write_text_atomic
+from .yuja import Course, Stream, Video, YuJa
 
-console = Console()
-STATE = ".yuja-offline.json"
+log = logging.getLogger(__name__)
+TRANSCRIPT_EXTS = (".srt", ".vtt", ".md", ".words.json")
 
 
 @dataclass
 class Options:
-    out_root: Path
-    video: bool = True  # False = audio only
-    all_angles: bool = True
+    library: Path
+    video: bool = True  # False: keep only the audio (much smaller files)
+    all_angles: bool = True  # False: only the first camera/screen angle
     transcribe: bool = True
-    engine: str = "qwen3"
     context: str = ""
-    keep_streams: bool = False
-    connections: int = 8
+    redo: bool = False
+
+
+@dataclass(frozen=True)
+class Target:
+    video_pid: int
+    node_pid: int | None = None
+    auth_code: int | None = None
+    course: Course | None = None
+    label: str = ""
 
 
 @dataclass
 class Job:
-    video: Video
-    course: Course | None
-    folder: Path
-    stem: Path  # folder / "<title>" (no extension)
-    media_file: Path | None = None
-    asr_source: Path | None = None
-    video_files: list[Path] | None = None
-    silent: bool = False
+    target: Target
+    folder: CourseFolder
+    name: str  # file name without extension
+    media_file: Path
+    title: str
+    date: str
+    audio: str  # "ok" | "silent" | "none"
 
 
-def _state(folder: Path) -> dict:
-    p = folder / STATE
-    return json.loads(p.read_text()) if p.exists() else {}
+@dataclass
+class Report:
+    saved: list[str] = field(default_factory=list)
+    transcribed: list[str] = field(default_factory=list)
+    skipped: int = 0
+    silent: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
 
 
-def _save_state(folder: Path, st: dict) -> None:
-    (folder / STATE).write_text(json.dumps(st, indent=1))
+def course_folder(library: Path, course: Course | None) -> CourseFolder:
+    return CourseFolder(library / (safe_name(course.label) if course else "Other videos"))
 
 
-def already_done(folder: Path, video_pid: int, need_transcript: bool) -> bool:
-    entry = _state(folder).get(str(video_pid))
-    if not entry or not Path(entry.get("media", "")).exists():
-        return False
-    return entry.get("transcribed") or entry.get("silent") or not need_transcript
-
-
-def _record(job: Job, **kw) -> None:
-    st = _state(job.folder)
-    e = st.setdefault(str(job.video.video_pid), {})
-    e.update(title=job.video.title, posted=job.video.posted_utc, **kw)
-    _save_state(job.folder, st)
-
-
-def _progress() -> Progress:
-    return Progress(
-        TextColumn("  {task.description}"),
-        BarColumn(),
-        DownloadColumn(),
-        TransferSpeedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-        transient=True,
-    )
-
-
-def fetch(yj: YuJa, video_pid: int, node_pid: int | None, auth_code: int | None,
-          course: Course | None, opt: Options) -> Job:
-    """Download every stream for one lecture and merge them into a single file."""
-    v = yj.video(video_pid, node_pid, auth_code)
-    folder = opt.out_root / (course.folder_name if course else "Other")
-    folder.mkdir(parents=True, exist_ok=True)
-    title = v.title if v.date and v.date in v.title else f"{v.date} {v.title}".strip()
-    job = Job(v, course, folder, folder / safe_name(title))
-
-    work = folder / ".streams" / str(v.video_pid)
-    streams = yj.streams(v)
+# --------------------------------------------------------------------------- fetch
+def _choose(streams: list[Stream], opt: Options) -> list[Stream]:
     audio = [s for s in streams if s.audio_only]
-    videos = [s for s in streams if not s.audio_only]
+    video = [s for s in streams if not s.audio_only]
     if not opt.video:
-        # Audio-only mode still needs *some* sound: use a video stream if there is no mic stream.
-        videos = [] if audio else videos[:1]
-    elif not opt.all_angles:
-        videos = videos[:1]
-    wanted = audio + videos
+        return audio[:1] or video[:1]  # no mic stream: the first angle carries the sound
+    return audio[:1] + (video if opt.all_angles else video[:1])
 
-    console.print(f"[bold]{v.title}[/]  ({v.duration // 60} min, {len(audio)} audio + {len(videos)} video stream(s))")
 
-    files: dict[str, Path] = {}
+def _download_streams(yj: YuJa, v: Video, opt: Options, work: Path) -> list[tuple[Stream, Path]]:
+    wanted = _choose(yj.streams(v), opt)
+    if not wanted:
+        raise YujaOfflineError(f"YuJa offers nothing downloadable for “{v.title}”.")
     for attempt in range(2):
         try:
-            with _progress() as prog:
-                for i, s in enumerate(wanted):
-                    label = "audio" if s.audio_only else f"video {i + 1 - len(audio)}"
-                    dest = work / f"{i:02d}-{s.kind}.{'ts.mp4' if s.is_hls else 'mp4'}"
-                    task = prog.add_task(label, total=None)
-                    if s.is_hls:
+            out = []
+            for i, s in enumerate(wanted):
+                dest = work / f"{s.index:02d}-{'audio' if s.audio_only else 'video'}.mp4"
+                label = "audio" if s.audio_only else f"video {sum(not x.audio_only for x in wanted[:i + 1])}"
+                if s.is_hls:
+                    with ui.status(f"downloading {label}…"):
                         download_hls(s.url, dest)
-                    else:
-                        download(s.url, dest, connections=opt.connections,
-                                 on_progress=lambda d, t, task=task: prog.update(task, completed=d, total=t))
-                    files[s.name] = dest
-            break
+                else:
+                    with ui.transfer(label) as update:
+                        download(s.url, dest, on_progress=update)
+                out.append((s, dest))
+            return out
         except LinkExpired:
             if attempt:
-                raise
-            console.print("  signed link expired; asking YuJa for fresh ones…")
-            streams = yj.streams(v)
-            by_name = {s.name: s for s in streams}
-            wanted = [by_name.get(s.name, s) for s in wanted]
+                raise YujaOfflineError("YuJa's download link keeps expiring. Try again in a minute.") from None
+            fresh = {s.index: s for s in yj.streams(v)}  # signed links last ~24 h: get new ones, then resume
+            wanted = [fresh.get(s.index, s) for s in wanted]
+    raise AssertionError("unreachable")
 
-    # YuJa's own captions, kept for comparison (VLC/IINA list them as a second subtitle track).
+
+def _pick_audio(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info], duration: float
+                ) -> tuple[int | None, str]:
+    """Input index whose audio to keep: the lecture mic, or a camera's own mic if the lecture mic is dead."""
+    candidates = [i for i, (s, p) in enumerate(files) if s.audio_only and infos[p].audio]
+    candidates += [i for i, (s, p) in enumerate(files) if not s.audio_only and infos[p].audio]
+    if not candidates:
+        return None, "none"
+    for i in candidates:
+        if not media.is_silent(files[i][1], duration):
+            return i, "ok"
+    return candidates[0], "silent"
+
+
+def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
+    folder = course_folder(opt.library, t.course)
+    e = folder.entry(t.video_pid)
+    old = folder.path / e["media"] if e.get("media") else None
+    if old and old.exists() and not opt.redo and (e.get("has_video", old.suffix == ".mp4") or not opt.video):
+        return Job(t, folder, e["stem"] if e.get("stem") else old.stem, old, e.get("title") or old.stem,
+                   e.get("date") or str(e.get("posted", ""))[:10], e.get("audio") or ("silent" if e.get("silent")
+                                                                                       else "ok"))
+
+    v = yj.video(t.video_pid, t.node_pid, t.auth_code)
+    name = folder.name(v.video_pid, v.title, v.date)
+    work = folder.work_dir(v.video_pid)
+    ui.info(f"[bold]{escape(v.title)}[/]  ({max(1, v.duration // 60)} min)")
+    files = _download_streams(yj, v, opt, work)
     if srt := yj.captions(v):
-        job.stem.with_suffix(".yuja.srt").write_text(srt, encoding="utf-8")
+        write_text_atomic(folder.file(name, ".yuja.srt"), srt)
 
-    # Pick the audio we'll transcribe: the dedicated mic stream if present.
-    src = files[audio[0].name] if audio else next((files[s.name] for s in videos if media.has_audio(files[s.name])), None)
-    job.asr_source = src
-    job.video_files = [files[s.name] for s in videos if s.name in files]
-    if src is not None and media.is_silent(src):
-        job.silent = True
-        console.print("  [yellow]this recording is silent (empty room / cancelled class?) — skipping transcript[/]")
+    infos = {p: media.probe(p) for _, p in files}
+    duration = float(v.duration) or max((i.duration for i in infos.values()), default=0.0)
+    audio_from, audio = _pick_audio(files, infos, duration)
+    has_video = any(infos[p].video for _, p in files)
+    out = folder.file(name, ".mp4" if has_video else ".m4a")
+    need = sum(p.stat().st_size for _, p in files)
+    if shutil.disk_usage(folder.path).free < need + 200_000_000:
+        raise YujaOfflineError(f"Not enough free disk space to save “{v.title}” ({need / 1e9:.1f} GB needed).")
+    n_audio = sum(s.audio_only for s, _ in files)
+    with ui.status(f"saving {escape(out.name)}…"):
+        media.mux([media.Input(p, s.offset_ms, "Lecture audio" if s.audio_only else f"Angle {k}")
+                   for k, (s, p) in enumerate(files, start=1 - n_audio)], out, audio_from)
+        had_transcript = e.get("transcript") == "done" or e.get("transcribed")
+        if had_transcript and has_video and folder.file(name, ".srt").exists():
+            media.embed_subtitles(out, folder.file(name, ".srt"))  # keep an earlier transcript with the new video
+    if old and old.exists() and old != out:
+        old.unlink()  # e.g. the audio-only .m4a, now superseded by the video
+    folder.update(v.video_pid, media=out.name, has_video=has_video, title=v.title, date=v.date,
+                  posted=v.posted_utc, audio=audio)
+    shutil.rmtree(work, ignore_errors=True)  # everything else works from the merged file
+    ui.ok(f"saved {escape(str(out))}")
+    if audio == "silent":
+        ui.warn("this recording is silent (empty room / cancelled class?), so there is nothing to transcribe")
+    elif audio == "none":
+        ui.warn("this recording has no audio track")
+    return Job(t, folder, name, out, v.title, v.date, audio)
 
-    inputs = [
-        media.Input(files[s.name], s.offset_ms, "Lecture audio" if s.audio_only else f"Angle {n}")
-        for n, s in enumerate(wanted, start=1 - len(audio))
-    ]
-    out = job.stem.with_suffix(".mp4" if any(not s.audio_only for s in wanted) else ".m4a")
-    media.mux(inputs, out)
-    job.media_file = out
-    _record(job, media=str(out), silent=job.silent, streams=[s.name for s in wanted])
-    console.print(f"  saved [green]{out}[/]")
-    return job
+
+# --------------------------------------------------------------------------- transcribe
+def read_slides(path: Path) -> list:
+    """OCR the video track that shows the most text. Best effort: never raises."""
+    try:
+        n = media.probe(path).video
+        if not n or not slides_mod.available():
+            return []
+        track = 0 if n == 1 else max(range(n), key=lambda i: slides_mod.text_amount(path, i))
+        return slides_mod.extract(path, track)
+    except Exception:
+        log.exception("slide OCR failed for %s", path)
+        return []
 
 
-def build_context(job: Job, extra: str, slide_terms: str = "") -> str:
-    parts = []
-    if job.course:
-        parts.append(f"{job.course.code} {job.course.name}")
-    vocab = job.folder / "vocab.txt"  # optional: one term per line, per course
+def build_context(course: Course | None, folder: Path, extra: str, slides: list) -> str:
+    parts = [course.name if course else ""]
+    vocab = folder / "vocab.txt"  # optional, one term per line
     if vocab.exists():
-        parts.append(" ".join(l.strip() for l in vocab.read_text().splitlines() if l.strip() and not l.startswith("#")))
-    if extra:
-        parts.append(extra)
-    if slide_terms:
-        parts.append(slide_terms)
+        parts.append(", ".join(line.strip() for line in vocab.read_text(errors="replace").splitlines()
+                               if line.strip() and not line.startswith("#")))
+    parts += [extra, slides_mod.context_terms(slides) if slides else ""]
     return ". ".join(p for p in parts if p)
 
 
-def _slides_for(job: Job) -> list:
-    """OCR the angle that shows the most text (the screen/slides capture, not the room camera)."""
-    vids = [v for v in (job.video_files or []) if v.exists()]
-    if not vids:
-        return []
-    try:
-        best = vids[0] if len(vids) == 1 else max(vids, key=slides_mod.text_amount)
-        with console.status("  reading slides…"):
-            return slides_mod.extract(best)
-    except Exception as e:  # OCR is a bonus; never fail the lecture over it
-        console.print(f"  [yellow]slide reading skipped: {e}[/]")
-        return []
+def write_transcript(stem: Path, words: list, slides: list, meta: dict) -> None:
+    """``stem``.srt / .vtt / .md / .words.json (``stem`` is a path without extension)."""
+    def out(ext: str) -> Path:
+        return stem.parent / f"{stem.name}{ext}"
+
+    meta = {"generator": f"yuja-offline {__version__}", **meta}
+    cues = captions.words_to_cues(words)
+    write_text_atomic(out(".srt"), captions.to_srt(cues))
+    write_text_atomic(out(".vtt"), captions.to_vtt(cues))
+    write_text_atomic(out(".md"), markdown.to_markdown(words, slides, meta))
+    write_text_atomic(out(".words.json"), json.dumps(
+        {"meta": meta, "words": [asdict(w) for w in captions.tidy(words)], "slides": [asdict(s) for s in slides]},
+        ensure_ascii=False, indent=1))
 
 
-def _md_meta(job: Job) -> dict:
-    v, c = job.video, job.course
-    from .paths import load_config
-
-    host = (load_config().get("base_url") or "").split("://")[-1]
-    return {
-        "title": v.title,
-        "course": c.code if c else "",
-        "course_name": c.name if c else "",
-        "course_full": f"{c.code} {c.name} ({c.term})" if c else "",
-        "date": v.date,
-        "duration": v.duration,
-        "source": f"YuJa recording ({host}, video {v.video_pid})" if host else f"YuJa video {v.video_pid}",
-    }
-
-
-def transcribe_job(job: Job, opt: Options) -> list[Path]:
-    work = job.folder / ".streams" / str(job.video.video_pid)
-    if job.silent or job.asr_source is None:
-        if not opt.keep_streams:
-            shutil.rmtree(work, ignore_errors=True)
-        return []
-    slides = _slides_for(job)
-    if slides:
-        console.print(f"  read {len(slides)} slide views")
-    wav = work / "asr.wav"
-    media.to_asr_wav(job.asr_source, wav)
-    ctx = build_context(job, opt.context, slides_mod.context_terms(slides) if slides else "")
+def transcribe_file(src: Path, work: Path, context: str) -> tuple[list, dict]:
+    with ui.status("preparing audio…"):
+        wav = media.to_asr_wav(src, work / "asr.wav")
     t0 = time.time()
-    with Progress(TextColumn("  transcribing"), BarColumn(), TextColumn("{task.percentage:>3.0f}%"),
-                  TimeRemainingColumn(), console=console, transient=True) as prog:
-        task = prog.add_task("asr", total=1.0)
-        words, meta = transcribe(wav, engine=opt.engine, context=ctx,
-                                 on_progress=lambda p: prog.update(task, completed=p))
-    meta.update(seconds=round(time.time() - t0, 1), video_pid=job.video.video_pid)
-    meta.update(_md_meta(job))
-    meta["model"] = meta.get("model", "").split("/")[-1]  # "Qwen3-ASR-1.7B"
-    outs = captions.write_all(words, job.stem, meta, slides)
-    # Embed our transcript as a soft subtitle track too, so it travels with the video.
-    if job.media_file and job.media_file.suffix == ".mp4":
-        _embed_subs(job.media_file, job.stem.with_suffix(".srt"))
-    _record(job, transcribed=True, engine=meta["engine"])
-    digest = captions.write_course_digest(job.folder, job.course.code if job.course else job.folder.name)
-    console.print(f"  transcript done in {meta['seconds'] / 60:.1f} min → {job.stem.with_suffix('.md').name}"
-                  + (f" (+ {digest.name})" if digest else ""))
-    if not opt.keep_streams:
+    with ui.fraction("transcribing") as update:
+        words, meta = asr.transcribe(wav, context=context, on_progress=update)
+    meta = {**meta, "seconds": round(time.time() - t0, 1), "model": str(meta.get("model", "")).split("/")[-1]}
+    return words, meta
+
+
+def transcribe_job(job: Job, slides: list, opt: Options) -> None:
+    course = job.target.course
+    work = job.folder.work_dir(job.target.video_pid)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        if slides:
+            ui.info(f"  read {len(slides)} slide views")
+        words, meta = transcribe_file(job.media_file, work, build_context(course, job.folder.path, opt.context, slides))
+        meta.update(title=job.title, date=job.date, duration=int(media.probe(job.media_file).duration),
+                    video_pid=job.target.video_pid, source=f"YuJa video {job.target.video_pid}",
+                    course=course.code if course else "", course_name=course.name if course else "",
+                    course_full=f"{course.code} {course.name} ({course.term})" if course else "")
+        write_transcript(job.folder.path / job.name, words, slides, meta)
+        if words and job.media_file.suffix == ".mp4":
+            try:
+                with ui.status("adding subtitles to the video…"):
+                    media.embed_subtitles(job.media_file, job.folder.file(job.name, ".srt"))
+            except YujaOfflineError as e:  # the .srt next to the video still works
+                log.warning("subtitle embedding failed: %s", e)
+        job.folder.update(job.target.video_pid, transcript="done" if words else "no-speech",
+                          engine=meta.get("engine", ""))
+        job.folder.write_digest(course.code if course and course.code else job.folder.path.name)
+    finally:
         shutil.rmtree(work, ignore_errors=True)
-    return outs
+    repairs = len(meta.get("repairs") or [])
+    ui.ok(f"transcript ready in {meta['seconds'] / 60:.1f} min → {escape(job.name)}.md"
+          + (f" ({repairs} passage(s) re-checked)" if repairs else "") + ("" if words else " (no speech found)"))
 
 
-def _embed_subs(mp4: Path, srt: Path) -> None:
-    import subprocess
-
-    tmp = mp4.with_name(mp4.stem + ".subs.mp4")
-    subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-i", str(mp4), "-i", str(srt), "-map", "0", "-map", "-0:s", "-map", "1:0",
-         "-c", "copy", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng",
-         "-metadata:s:s:0", "title=Transcript (Qwen3-ASR)", "-movflags", "+faststart", str(tmp)],
-        check=True,
-    )
-    tmp.replace(mp4)
+# --------------------------------------------------------------------------- batch
+def _fail(report: Report, label: str, e: BaseException) -> None:
+    if isinstance(e, YujaOfflineError):
+        msg = str(e)
+    else:
+        log.exception("unexpected error: %s", label)
+        msg = f"unexpected error ({type(e).__name__}); details are in the log"
+    ui.error(f"{escape(label)}: {escape(msg)}")
+    report.failed.append((label, msg))
 
 
-def cleanup(job: Job, opt: Options) -> None:
-    if not opt.keep_streams and not opt.transcribe:
-        shutil.rmtree(job.folder / ".streams" / str(job.video.video_pid), ignore_errors=True)
+def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
+    report = Report()
+    jobs: list[Job] = []
+    seen: set[int] = set()
+    signed_out: NotSignedIn | None = None
+    for t in targets:  # phase 1: downloads (fast), so every video is watchable early
+        if t.video_pid in seen:
+            continue
+        seen.add(t.video_pid)
+        folder = course_folder(opt.library, t.course)
+        if not opt.redo and folder.done(t.video_pid, opt.video, opt.transcribe):
+            report.skipped += 1
+            continue
+        label = t.label or str(t.video_pid)
+        for attempt in range(2):
+            try:
+                job = fetch(yj, t, opt)
+                jobs.append(job)
+                report.saved.append(job.media_file.name)
+                if job.audio == "silent":
+                    report.silent.append(job.media_file.name)
+            except NotSignedIn as e:
+                if attempt == 0:
+                    try:
+                        yj.ensure_signed_in()  # silent renewal, then retry this lecture
+                        continue
+                    except NotSignedIn as e2:
+                        e = e2
+                signed_out = e
+            except NotAVideo:
+                folder.update(t.video_pid, not_video=True, title=t.label)
+                report.skipped += 1
+            except Exception as e:  # one lecture must never take the batch down
+                _fail(report, label, e)
+            break
+        if signed_out:
+            break
+
+    if opt.transcribe:
+        _transcribe_all([j for j in jobs if j.audio == "ok" and not transcript_finished(
+            {} if opt.redo else j.folder.entry(j.target.video_pid))], opt, report)
+    if signed_out:
+        raise signed_out
+    return report
+
+
+def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:
+    if not todo:
+        return
+    if asr.default_engine() is None:
+        ui.warn(asr.unavailable_reason())
+        return
+    # The next lecture's slides are read (Neural Engine) while this one is transcribed (GPU).
+    with ThreadPoolExecutor(max_workers=1) as ocr:
+        pending: dict[int, Future] = {}
+        for i, job in enumerate(todo):
+            for k in (i, i + 1):
+                if k < len(todo) and k not in pending:
+                    pending[k] = ocr.submit(read_slides, todo[k].media_file)
+            ui.info(f"[bold]Transcribing[/] {escape(job.name)}" + (f"  ({i + 1}/{len(todo)})" if len(todo) > 1 else ""))
+            try:
+                transcribe_job(job, pending.pop(i).result(), opt)
+                report.transcribed.append(job.name)
+            except MemoryError:
+                _fail(report, job.name, YujaOfflineError("ran out of memory; close other apps and run again"))
+            except Exception as e:
+                _fail(report, job.name, e)

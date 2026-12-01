@@ -1,101 +1,106 @@
 # yuja-offline
 
-Keep your YuJa lecture recordings offline and get **much better transcripts** than YuJa's
-auto-captions, all on your own Mac.
+Download your YuJa lecture recordings to watch in any player, and get **much better
+transcripts** than YuJa's auto-captions, all on your own Mac.
 
-* Signs in through your school's normal SSO/Duo page in a real browser window. The tool never
-  sees your password.
-* Pulls the **original recordings** (not the re-encoded stream): the lecture mic plus every
-  camera/screen angle. It merges them into one MP4 in sync, with no re-encoding.
-* Transcribes locally with **Qwen3-ASR-1.7B** (MLX, Apple Silicon). Nothing is uploaded anywhere.
-* **Reads the slides** with on-device OCR (Apple Vision). Slide titles and terms steer the
-  speech model toward the right jargon, and the slide text is placed into the transcript.
-* Writes an **AI-ready Markdown transcript** (`.md`) you can drag straight into ChatGPT or Claude.
-  It has a header that tells the AI what it's reading, an outline of the slides covered,
-  `[h:mm:ss]`-stamped paragraphs, and each slide's text quoted where it appeared.
-  A combined `_All lectures - <course>.md` is kept up to date for whole-course questions.
-* Also writes `.srt` / `.vtt` subtitles and a word-level `.words.json`. The transcript is
-  embedded as a subtitle track, and YuJa's own captions are saved as `.yuja.srt` for comparison.
-* Skips recordings of an empty room (cancelled class, holiday) instead of "transcribing" silence.
-* Resumable parallel downloads, so a 600 MB lecture takes seconds on campus Wi-Fi.
+- **Signs in like you do:** your school's normal SSO/Duo page in a real browser window. The tool never sees your password.
+- **Original quality:** the lecture mic plus every camera/screen angle, merged into one MP4 in sync, with no re-encoding.
+- **Better transcripts, locally:** Qwen3-ASR-1.7B on Apple Silicon. Nothing is uploaded anywhere.
+- **Reads the slides** (Apple Vision OCR): slide terms steer the transcript toward the right jargon, and slide
+  text appears in the transcript.
+- **AI-ready Markdown:** one `.md` per lecture (plus one per course) to drag into ChatGPT or Claude.
+- **Robust:** downloads resume, finished lectures are skipped, an empty-room recording isn't "transcribed",
+  and one bad lecture never stops the rest.
 
 ## Install
 
-Requirements: an Apple Silicon Mac, [Homebrew](https://brew.sh), and Google Chrome.
-(A CUDA backend for Linux/NVIDIA is in progress on the `cuda-backend` branch.)
+Works on any Mac (Apple Silicon or Intel, Chrome, Edge or just Safari). No Homebrew, Xcode or admin
+password needed.
 
-```bash
-brew install uv ffmpeg
-git clone <this repo> && cd yuja-offline
-uv sync
-```
+1. Double-click **Install.command** (or, in Terminal: `bash install.sh`).
+2. Double-click **YuJa Offline** on your Desktop, or type `yuja` in a new Terminal window.
 
-The first transcription downloads the speech models (~5 GB) into `~/.cache/huggingface`.
+If macOS says it "cannot verify" Install.command, see **READ ME FIRST.txt**.
+
+| | Apple Silicon (M1+), macOS 14+ | Intel Mac, or macOS 13 |
+|---|---|---|
+| Download lectures | ✓ | ✓ |
+| Transcripts and slide reading | ✓ (one-time ~8.4 GB model download) | slide reading only |
 
 ## Use
 
+The easiest way is the guided mode: run `yuja` with nothing after it. It asks for your school's YuJa
+address, opens a sign-in window, lists your courses, and downloads what you pick.
+
+Or use commands:
+
 ```bash
-uv run yuja login https://yuja.example.edu     # once; your school's YuJa address
-uv run yuja courses --term "2026 Fall"         # your course channels
-uv run yuja lectures "BIOH1"                 # what's in one course (✓ = already offline)
+yuja login yourschool.yuja.com      # once (the address you see when watching a lecture)
+yuja courses --term "2026 Fall"     # your course channels
+yuja lectures "BIOH1"             # what's in a course, and what you already have
 
-uv run yuja get "BIOH1" --last 1             # newest lecture: video + transcript
-uv run yuja get "BIOH1"                      # the whole course (skips what you already have)
-uv run yuja get "https://yuja.example.edu/V/Video?v=…&node=…"   # one video by link
-uv run yuja get "BIOH1" --audio-only         # small files: audio + transcript only
+yuja get "BIOH1"                  # every lecture of the course (skips what you have)
+yuja get "BIOH1" --pick new       # only new ones   (also: --pick "last 3", --pick "1,4,6-9")
+yuja get "BIOH1" --no-transcribe  # videos only
+yuja get "BIOH1" --audio-only     # small files: audio + transcript
+yuja get "https://yourschool.yuja.com/V/Video?v=…&node=…"   # one video, by its link
 
-uv run yuja follow "BIOH1"                   # then, after each class:
-uv run yuja sync
+yuja follow "BIOH1"               # then after each class:
+yuja sync
 
-uv run yuja transcribe some-recording.m4a      # transcribe any local file
+yuja transcribe recording.m4a       # transcribe any local audio/video file
+yuja doctor                         # check that everything works
+yuja logout                         # forget your sign-in on this Mac
 ```
 
 Files land in `~/Movies/YuJa/<course>/`:
 
 ```
-BIOH1-01 2026 Fall Quarter - Introduction to Biology/
-  _All lectures - BIOH1-01.md      ← every lecture in one file, for "explain week 6" questions
-  BIOH1 01 2026-11-24.mp4          ← all angles + audio + embedded transcript
-  BIOH1 01 2026-11-24.md           ← AI-ready transcript with slide text (drag into a chat)
-  BIOH1 01 2026-11-24.srt / .vtt   ← subtitles, verbatim (VLC/IINA load these automatically)
-  BIOH1 01 2026-11-24.words.json   ← every word with start/end time + slide OCR
-  BIOH1 01 2026-11-24.yuja.srt     ← YuJa's captions, for comparison
-  vocab.txt                          ← optional: course jargon, one term per line
+_All lectures - BIOH1-01.md        every transcript in one file, for whole-course questions
+BIOH1 01 2026-11-24.mp4            all angles + audio + transcript as a subtitle track
+BIOH1 01 2026-11-24.md             AI-ready transcript with slide text
+BIOH1 01 2026-11-24.srt / .vtt     subtitles, word for word (VLC/IINA load them automatically)
+BIOH1 01 2026-11-24.words.json     every word with its time, plus the slides
+BIOH1 01 2026-11-24.yuja.srt       YuJa's own captions, for comparison
+vocab.txt                            optional: course jargon, one term per line
 ```
 
-**Better jargon:** this happens automatically from the slides and course name. For lectures
-without slides, drop a `vocab.txt` in the course folder (e.g. `Karger`, `amortized`,
-`s-t min cut`) or pass `--context "…"`.
+**Several camera angles:** each becomes a video track; switch with *Video → Video Track* in VLC or IINA.
 
-**Using the transcript with an AI:** drag the lecture's `.md` (about 16k tokens for 95 minutes)
-or the course's `_All lectures` file into the chat and ask away. For example: "summarize the
-argument for why Karger's algorithm succeeds with probability ≥ 2/n², with timestamps". The
-`.md` drops "um/uh" and stutters for readability; the `.srt` stays word-for-word.
+**Using a transcript with an AI:** drag the lecture's `.md` (about 16k tokens for 95 minutes) or the course's
+`_All lectures` file into the chat. The header tells the AI what it is reading; `[h:mm:ss]` marks let it
+point you to the moment in the video.
 
-**Multiple angles:** lectures recorded with several cameras/screens get one video track per
-angle. Switch with *Video → Video Track* in VLC or IINA.
-
-## Speech engines
-
-| engine | model | notes |
-|---|---|---|
-| `qwen3` (default) | Qwen/Qwen3-ASR-1.7B + Qwen3-ForcedAligner | Best accuracy that fits in 16 GB; takes a vocabulary hint; word timestamps |
-| `parakeet` | FluidVoice-Labs/fluid-speech-pro-mlx | Much faster, no vocabulary hint. `uv sync --extra parakeet` |
+**Jargon:** slide titles and terms are used automatically. For lectures without slides, add a `vocab.txt`
+to the course folder or pass `--context "Dijkstra, amortized, …"`.
 
 ## How it works
 
-YuJa's web player calls a handful of JSON endpoints after you sign in (`VideoListNodeChildrenJSON`,
-`VideoJSON`, `VideoSource`, `CaptionFile`). This tool calls the same ones with your own session,
-so it can only reach videos your account can already watch. See `src/yuja_offline/yuja.py`.
+YuJa's own web player calls a handful of JSON endpoints after you sign in. This tool calls the same ones
+with your session, so it can only reach recordings your account can already watch (see `yuja.py`).
 
-Your session cookies are kept in `~/Library/Application Support/yuja-offline/` (mode 600),
-never in this repo.
+Transcription runs Qwen3-ASR over ~30 s chunks with the slide terms as a hint, then double-checks itself:
+chunks where the model echoed the hint, looped or stopped early, and stretches where the microphone hears
+speech but no words came out, are decoded again without the hint (see `asr_guard.py`).
+
+Your session lives in `~/Library/Application Support/yuja-offline/` (private to your user), never in the
+library or this repo. Logs: `~/Library/Logs/yuja-offline.log` (signed links and tokens are redacted).
+
+## Sharing it
+
+The repo is private. To give it to a friend, run `scripts/make-zip.sh` and send them the zip; it contains
+everything needed, and they don't need git or a GitHub account.
 
 ## Fair use
 
-This is for your own studying and accessibility, e.g. as part of a disability accommodation.
-Don't redistribute course recordings. Instructors and schools set their own rules on
-downloads.
+This is for your own studying and accessibility, for example as part of a disability accommodation.
+Don't redistribute course recordings. Instructors and schools set their own rules about downloads.
+
+## Development
+
+```bash
+uv sync && uv run pytest
+```
 
 ## License
 
