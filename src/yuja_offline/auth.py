@@ -252,8 +252,9 @@ def refresh(base_url: str) -> bool:
         with sync_playwright() as p:
             ctx = _launch(p, headless=True)
             try:
-                try:
-                    ctx.new_page().goto(base_url, wait_until="commit", timeout=20_000)
+                try:  # YuJa's SAML entry point; the landing page itself never starts single sign-on
+                    ctx.new_page().goto(base_url.rstrip("/") + "/D/SamlAuthentication", wait_until="commit",
+                                        timeout=20_000)
                 except Exception:
                     pass
                 for _ in range(15):  # SSO redirects bounce back to YuJa within a few seconds

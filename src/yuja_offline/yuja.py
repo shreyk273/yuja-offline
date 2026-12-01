@@ -13,6 +13,8 @@ own session, and nothing here bypasses YuJa's access checks.
 from __future__ import annotations
 
 import re
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -177,7 +179,27 @@ class YuJa:
             self.http = auth.client(self.base)
             if self.signed_in():
                 return
+        if sys.stdin.isatty():  # someone is at the keyboard: just open the sign-in window and carry on
+            ui.info("Your YuJa session has expired (YuJa signs you out after a while); opening the sign-in window…")
+            self.base = auth.sign_in(self.base)
+            self.http = auth.client(self.base)
+            if self.signed_in():
+                return
         raise NotSignedIn("Your YuJa session has expired. Run:  yuja login")
+
+    def keep_alive(self, every: float = 600.0):
+        """Ping YuJa while a long download runs (it signs you out after ~30 idle minutes). Returns a stop()."""
+        stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(every):
+                try:
+                    self._request("GET", auth.SESSION_PROBE, headers=XHR)
+                except Exception:
+                    pass
+
+        threading.Thread(target=loop, daemon=True, name="yuja-keepalive").start()
+        return stop.set
 
     # ---- folders / courses -------------------------------------------------
     def children(self, node_pid: int) -> list[dict]:

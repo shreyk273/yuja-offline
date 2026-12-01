@@ -270,9 +270,9 @@ def _fail(report: Report, label: str, e: BaseException) -> None:
 
 def _renew(yj: YuJa) -> bool:
     try:
-        yj.ensure_signed_in()
+        yj.ensure_signed_in()  # silent renewal, or the sign-in window if someone is at the keyboard
         return True
-    except NotSignedIn:
+    except YujaOfflineError:  # includes NotSignedIn and a sign-in window closed early
         return False
 
 
@@ -281,7 +281,24 @@ def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
     jobs: list[Job] = []
     seen: set[int] = set()
     signed_out: NotSignedIn | None = None
-    for t in targets:  # phase 1: downloads (fast), so every video is watchable early
+    stop_pinging = yj.keep_alive()
+    try:
+        signed_out = _download_all(yj, targets, opt, report, jobs, seen)
+    finally:
+        stop_pinging()
+    if opt.transcribe:
+        _transcribe_all([j for j in jobs if j.audio == "ok" and not transcript_finished(
+            {} if opt.redo else j.folder.entry(j.target.video_pid))], opt, report)
+    if signed_out:
+        raise signed_out
+    return report
+
+
+def _download_all(yj: YuJa, targets: list[Target], opt: Options, report: Report, jobs: list[Job],
+                  seen: set[int]) -> NotSignedIn | None:
+    """Phase 1: downloads (fast), so every video is watchable early. Returns the sign-out that stopped it, if any."""
+    signed_out: NotSignedIn | None = None
+    for t in targets:
         if t.video_pid in seen:
             continue
         seen.add(t.video_pid)
@@ -309,13 +326,7 @@ def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
             break
         if signed_out:
             break
-
-    if opt.transcribe:
-        _transcribe_all([j for j in jobs if j.audio == "ok" and not transcript_finished(
-            {} if opt.redo else j.folder.entry(j.target.video_pid))], opt, report)
-    if signed_out:
-        raise signed_out
-    return report
+    return signed_out
 
 
 def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:

@@ -83,3 +83,33 @@ def test_slide_reading_never_hangs_or_raises(tmp_path, monkeypatch):
     assert slides.read(clip, timeout=0.01) == []  # stalled child is killed, no slides
     assert slides.amounts([clip, clip], timeout=0.01) == [0, 0]
     assert isinstance(slides.read(clip), list)  # the real thing works end to end
+
+
+def test_signed_out_mid_batch_still_transcribes_what_was_downloaded(tmp_path, monkeypatch):
+    import pytest
+
+    from yuja_offline.errors import NotSignedIn
+    from yuja_offline.library import CourseFolder
+
+    class FakeYuJa:
+        def keep_alive(self):
+            return lambda: None
+
+        def ensure_signed_in(self):
+            raise NotSignedIn()
+
+    fetched, transcribed = [], []
+
+    def fake_fetch(yj, t, opt):
+        if t.video_pid == 2:
+            raise NotSignedIn()
+        fetched.append(t.video_pid)
+        folder = CourseFolder(tmp_path / "Other videos")
+        return pipeline.Job(t, folder, f"L{t.video_pid}", tmp_path / f"L{t.video_pid}.mp4", "L", "", "ok")
+
+    monkeypatch.setattr(pipeline, "fetch", fake_fetch)
+    monkeypatch.setattr(pipeline, "_transcribe_all", lambda jobs, opt, report: transcribed.extend(
+        j.target.video_pid for j in jobs))
+    with pytest.raises(NotSignedIn):
+        pipeline.run(FakeYuJa(), [pipeline.Target(i) for i in (1, 2, 3)], pipeline.Options(library=tmp_path))
+    assert fetched == [1] and transcribed == [1]  # stopped at 2, never tried 3, still transcribed 1
