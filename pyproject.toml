@@ -20,6 +20,19 @@ dependencies = [
     "typer>=0.20,<1",
 ]
 
+[project.optional-dependencies]
+# NVIDIA GPUs on Linux: the same Qwen3-ASR models through the official qwen-asr package
+# (engine "qwen3-cuda"). Never installed on a Mac.
+cuda = [
+    "qwen-asr>=0.0.6,<0.1 ; sys_platform == 'linux'",
+    "torch>=2.9,<2.10 ; sys_platform == 'linux'",
+]
+# Optional faster batching for a backlog of lectures: YUJA_CUDA_BACKEND=vllm.
+vllm = [
+    "qwen-asr[vllm]>=0.0.6,<0.1 ; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch>=2.9,<2.10 ; sys_platform == 'linux'",
+]
+
 [project.scripts]
 yuja = "yuja_offline:main"
 
@@ -35,3 +48,13 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# The Linux-only cuda/vllm extras pin transformers 4.57 (huggingface-hub < 1, numpy < 2.3). uv.lock is
+# shared by all platforms, and install.sh turns it into the Mac's version pins. Resolving each platform
+# on its own keeps the Mac on its tested, newer versions instead of letting the CUDA stack pull them down.
+environments = [
+    "sys_platform == 'darwin'",
+    "sys_platform == 'linux'",
+    "sys_platform == 'win32'",
+]
