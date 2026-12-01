@@ -16,7 +16,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -87,7 +87,6 @@ class Lecture:
     node_pid: int
     title: str
     folder: str = ""  # sub-folder inside the course, "" at top level
-    raw: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def parse_video_url(url: str) -> tuple[int, int | None, int | None]:
@@ -266,7 +265,7 @@ class YuJa:
             if n.get("isDeleted") or n.get("isAncestorDeleted") or n.get("hidden"):
                 continue
             if n.get("videoPID"):
-                out.append(Lecture(int(n["videoPID"]), int(n["videoListNodePID"]), n.get("title") or "", _folder, n))
+                out.append(Lecture(int(n["videoPID"]), int(n["videoListNodePID"]), n.get("title") or "", _folder))
             elif not n.get("classNode") and _depth < 4 and n.get("videoListNodePID"):
                 sub = f"{_folder}/{n.get('title')}" if _folder else (n.get("title") or "")
                 try:

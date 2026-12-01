@@ -169,6 +169,8 @@ def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
         files = _order_angles(files, infos)
         audio_from, audio = _pick_audio(files, infos)  # indices changed with the new order
         has_video = opt.video and any(infos[p].video for _, p in files)
+        base_ms = min(s.offset_ms for s, _ in files)
+        audio_delay_ms = files[audio_from][0].offset_ms - base_ms if audio_from is not None else 0
         out = folder.file(name, ".mp4" if has_video else ".m4a")
         need = sum(p.stat().st_size for _, p in files)
         if shutil.disk_usage(folder.path).free < need + 200_000_000:
@@ -186,11 +188,12 @@ def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
     if old and old.exists() and old != out and old.suffix == ".m4a" and out.suffix == ".mp4":
         old.unlink()  # the audio-only file, now superseded by the full video (never delete a video for audio)
     # The merged file's timeline can differ from an earlier layout (offsets): only keep a transcript made on it.
-    keep_transcript = same_layout and e.get("transcript") == "done" and folder.file(name, ".srt").exists()
+    keep_transcript = (same_layout and e.get("transcript") == "done" and folder.file(name, ".srt").exists()
+                       and e.get("audio_delay_ms") == audio_delay_ms)  # the words still line up with the new file
     if keep_transcript and has_video:
         media.embed_subtitles(out, folder.file(name, ".srt"))
     folder.update(v.video_pid, media=out.name, has_video=has_video, title=v.title, date=v.date,
-                  posted=v.posted_utc, audio=audio, all_angles=opt.all_angles,
+                  posted=v.posted_utc, audio=audio, all_angles=opt.all_angles, audio_delay_ms=audio_delay_ms,
                   video_offered=any(not s.audio_only for s in streams),
                   transcript=e.get("transcript") if keep_transcript else None, transcribed=False)
     shutil.rmtree(work, ignore_errors=True)  # everything else works from the merged file
@@ -281,6 +284,8 @@ def transcribe_job(job: Job, prepared: tuple[list, Path], opt: Options) -> None:
 def _fail(report: Report, label: str, e: BaseException) -> None:
     if isinstance(e, YujaOfflineError):
         msg = str(e)
+    elif isinstance(e, OSError) and e.strerror:  # unplugged drive, read-only folder, no permission, disk full
+        msg = f"can't use {e.filename or 'the library folder'}: {e.strerror}"
     else:
         log.exception("unexpected error: %s", label)
         msg = f"unexpected error ({type(e).__name__}); details are in the log"

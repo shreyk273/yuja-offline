@@ -110,3 +110,42 @@ def test_gone(server, tmp_path, monkeypatch):
     monkeypatch.setattr(Handler, "do_GET", lambda self: (self.send_response(404), self.end_headers()))
     with pytest.raises(YujaOfflineError, match="no longer has"):
         dl.download(server, tmp_path / "f.mp4")
+
+
+def test_ctrl_c_stops_a_stalled_download_quickly(tmp_path, monkeypatch):
+    import os
+    import signal
+    import time
+
+    class Stall(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            rng = self.headers.get("Range", "")
+            if rng == "bytes=0-0":
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 0-0/{len(BLOB)}")
+                self.send_header("Content-Length", "1")
+                self.end_headers()
+                self.wfile.write(BLOB[:1])
+                return
+            a, b = map(int, rng.split("=")[1].split("-"))
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {a}-{b}/{len(BLOB)}")
+            self.send_header("Content-Length", str(b - a + 1))
+            self.end_headers()
+            self.wfile.write(BLOB[a:a + 1000])
+            self.wfile.flush()
+            time.sleep(20)  # stall mid-body
+
+    monkeypatch.setattr(dl, "CHUNK", 1024 * 1024)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Stall)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+    t0 = time.time()
+    with pytest.raises(KeyboardInterrupt):
+        dl.download(f"http://127.0.0.1:{srv.server_address[1]}/f.mp4", tmp_path / "f.mp4")
+    assert time.time() - t0 < 13  # within one read timeout, not minutes
+    assert (tmp_path / "f.mp4.part.json").exists()  # resumable
+    srv.shutdown()

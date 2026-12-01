@@ -37,7 +37,7 @@ class _Stopped(Exception):
 
 def _client() -> httpx.Client:
     return httpx.Client(headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}, follow_redirects=True,
-                        timeout=httpx.Timeout(30, connect=15))  # a stalled connection is noticed within 30 s
+                        timeout=httpx.Timeout(10, connect=15))  # a stalled read is retried (and Ctrl-C noticed) in 10 s
 
 
 def _check(r: httpx.Response) -> None:
@@ -199,7 +199,8 @@ def _ranged(client: httpx.Client, url: str, part: Path, state_path: Path, total:
                 done.add(f.result())  # re-raises the first failure
             save()
     except BaseException:
-        stop.set()  # Ctrl-C or a failure: stop the other connections promptly
+        stop.set()  # Ctrl-C or a failure: stop the other connections promptly,
+        client.close()  # including ones stuck waiting on a stalled read
         raise
     finally:
         pool.shutdown(wait=True, cancel_futures=True)

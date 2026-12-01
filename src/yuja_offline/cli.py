@@ -369,6 +369,9 @@ def main() -> None:
         if callable(getattr(e, "show", None)) and isinstance(getattr(e, "exit_code", None), int):
             e.show()
             sys.exit(e.exit_code)
+        if isinstance(e, OSError) and e.strerror:  # e.g. an unplugged drive or a read-only folder
+            ui.error(escape(f"Can't use {e.filename or 'a folder'}: {e.strerror}."))
+            sys.exit(1)
         log.exception("unexpected error")
         ui.error(escape(f"Something unexpected went wrong ({type(e).__name__}: {e})."))
         ui.info(f"Details were saved to {escape(str(log_path()))}. Running the command again usually resumes fine.")
