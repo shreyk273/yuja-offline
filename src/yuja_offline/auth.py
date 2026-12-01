@@ -242,9 +242,12 @@ def login(base_url: str) -> dict:
                     page.wait_for_timeout(500)
             except Exception:
                 pass  # course listing is optional; links still work
-            base_url = _canonical(ctx, base_url)
+            try:  # best effort: the session was saved above, even if the window is closed by now
+                base_url = _canonical(ctx, base_url)
+                _save(ctx.cookies(), base_url)
+            except Exception:
+                pass
             learned["base_url"] = base_url
-            _save(ctx.cookies(), base_url)
         finally:
             try:
                 ctx.close()

@@ -191,8 +191,8 @@ def _ranged(client: httpx.Client, url: str, part: Path, state_path: Path, total:
         return i
 
     pool = ThreadPoolExecutor(max_workers=CONNECTIONS)
+    futures = {pool.submit(fetch, i) for i in range((total + CHUNK - 1) // CHUNK) if i not in done}
     try:
-        futures = {pool.submit(fetch, i) for i in range((total + CHUNK - 1) // CHUNK) if i not in done}
         while futures:
             finished, futures = wait(futures, return_when=FIRST_COMPLETED)
             for f in finished:
@@ -205,6 +205,9 @@ def _ranged(client: httpx.Client, url: str, part: Path, state_path: Path, total:
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
         os.close(fd)
+        for f in futures:  # chunks that finished while we were stopping are kept for the resume
+            if f.done() and not f.cancelled() and f.exception() is None:
+                done.add(f.result())
         save()
 
 
