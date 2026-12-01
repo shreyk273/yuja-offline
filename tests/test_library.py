@@ -63,6 +63,20 @@ def test_digest_orders_by_posting_date(tmp_path):
         n = f.name(pid, f"L{pid}", date)
         f.file(n, ".md").write_text(f"# {n}\n\nbody {pid}\n")
         f.update(pid, transcript="done", posted=date)
-    out = f.write_digest("CSE/ECE 201")  # "/" in a course code must not create a sub-folder
+    [out] = f.write_digest("CSE/ECE 201")  # "/" in a course code must not create a sub-folder
     text = out.read_text()
     assert out.parent == f.path and text.index("body 1") < text.index("body 2")
+
+
+def test_digest_splits_into_chat_sized_parts(tmp_path, monkeypatch):
+    import yuja_offline.library as lib
+
+    monkeypatch.setattr(lib, "DIGEST_PART_CHARS", 100)
+    f = CourseFolder(tmp_path / "c")
+    for pid in range(1, 4):
+        n = f.name(pid, f"L{pid}", f"2026-01-0{pid}")
+        f.file(n, ".md").write_text(f"# {n}\n\n" + "x" * 80 + "\n")
+        f.update(pid, transcript="done", posted=f"2026-01-0{pid}")
+    parts = f.write_digest("C")
+    assert [p.name for p in parts] == [f"_All lectures - C (part {i} of 3).md" for i in (1, 2, 3)]
+    assert len(f.write_digest("C")) == 3 and len(list(f.path.glob("_All*"))) == 3  # no stale parts

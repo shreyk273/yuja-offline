@@ -10,7 +10,9 @@ from __future__ import annotations
 from .captions import CLAUSE_END, SENTENCE_END, Word, tidy
 
 FILLERS = {"um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"}
-KEEP_DOUBLED = {"that", "had", "is"}  # "that that", "had had" can be grammatical
+KEEP_DOUBLED = {"that", "had", "is", "very", "really", "many", "much", "so", "no", "yes"}  # grammar, emphasis
+PAUSE_BREAK = 8.0  # a pause this long always starts a new paragraph
+SHOW_BREAK = 60.0  # and one this long is marked, so an AI can tell when the class paused
 MIN_SLIDE_SECONDS = 20.0  # shorter = flipping past a slide; not worth a heading
 PARA_PAUSE, PARA_MIN, PARA_MAX = 1.5, 350, 1000  # paragraph breaks: pause (s), min/max chars
 
@@ -36,7 +38,8 @@ def clean_for_reading(words: list[Word]) -> list[Word]:
             if end in ".?!" and out and not out[-1].text.endswith(SENTENCE_END + CLAUSE_END):
                 out[-1] = Word(out[-1].start, out[-1].end, out[-1].text + end)
             continue
-        if out and n and n.isalpha() and n not in KEEP_DOUBLED and n == _norm(out[-1].text):
+        if (out and n and n.isalpha() and n not in KEEP_DOUBLED and n == _norm(out[-1].text)
+                and not out[-1].text.endswith(SENTENCE_END)):  # "like m. M is" is two sentences, not a stutter
             prev = out[-1]
             out[-1] = Word(prev.start, w.end, _cap(w.text) if prev.text[:1].isupper() else w.text)
             continue
@@ -49,7 +52,8 @@ def clean_for_reading(words: list[Word]) -> list[Word]:
         while i < len(out):
             gram = [_norm(x.text) for x in out[i:i + n]]
             j = i + n
-            while len(gram) == n and all(gram) and [_norm(x.text) for x in out[j:j + n]] == gram:
+            while (len(gram) == n and all(gram) and [_norm(x.text) for x in out[j:j + n]] == gram
+                   and not any(x.text.endswith(SENTENCE_END) for x in out[j - n:j])):
                 j += n
             if j > i + n:
                 kept = out[j - n:j]  # keep the last copy (it carries the right punctuation)
@@ -147,9 +151,12 @@ def to_markdown(words: list[Word], slides: list | None, meta: dict) -> str:
         para.append(w)
         nxt = words[i + 1] if i + 1 < len(words) else None
         size = sum(len(x.text) + 1 for x in para)
-        if nxt is None or (w.text.endswith(SENTENCE_END)
-                           and ((nxt.start - w.end >= PARA_PAUSE and size >= PARA_MIN) or size >= PARA_MAX)):
+        gap = nxt.start - w.end if nxt else 0.0
+        if nxt is None or gap >= PAUSE_BREAK or (w.text.endswith(SENTENCE_END)
+                                                 and ((gap >= PARA_PAUSE and size >= PARA_MIN) or size >= PARA_MAX)):
             flush()
+            if gap >= SHOW_BREAK:
+                md.extend([f"*[no speech {hms(w.end)}–{hms(nxt.start)}]*", ""])
     flush()
     while k < len(shown):
         slide_heading(shown[k])

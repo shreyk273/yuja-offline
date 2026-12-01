@@ -12,6 +12,7 @@ BLOB = bytes(range(256)) * 4096 * 9  # ~9 MB
 class Handler(BaseHTTPRequestHandler):
     mode = "ranged"  # "ranged" | "ignore-range" | "expired" | "flaky"
     calls = 0
+    failed_once: set = set()
 
     def log_message(self, *a):
         pass
@@ -28,7 +29,8 @@ class Handler(BaseHTTPRequestHandler):
             a, b = rng.split("=")[1].split("-")
             a, b = int(a), min(int(b), len(BLOB) - 1)
             body = BLOB[a:b + 1]
-            if cls.mode == "flaky" and cls.calls % 3 == 0 and len(body) > 10:
+            if cls.mode == "flaky" and rng not in cls.failed_once and len(body) > 10:
+                cls.failed_once.add(rng)  # every range is cut short once: the client must retry it
                 body = body[: len(body) // 2]  # short read: client must retry
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {a}-{b}/{len(BLOB)}")
@@ -59,6 +61,7 @@ def server(monkeypatch):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     Handler.calls = 0
+    Handler.failed_once = set()
     yield f"http://127.0.0.1:{srv.server_address[1]}/f.mp4"
     srv.shutdown()
 

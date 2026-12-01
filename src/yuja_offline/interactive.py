@@ -13,7 +13,7 @@ from rich.table import Table
 from . import auth, pipeline, ui
 from . import transcribe as asr
 from .errors import NotSignedIn, YujaError, YujaOfflineError
-from .paths import default_library, load_config
+from .paths import default_library, exclusive_run, load_config
 from .yuja import Course, YuJa, parse_video_url
 
 COURSES_SHOWN = 15
@@ -70,10 +70,13 @@ def _pick_course(yj: YuJa) -> Course | None:
     try:
         courses = yj.courses()
     except YujaError as e:
-        ui.warn(str(e))
-        return None
+        ui.warn(escape(str(e)))
+        courses = []
     if not courses:
-        ui.warn("YuJa lists no course channels for your account.")
+        link = Prompt.ask("YuJa didn't list any courses. Paste a lecture's link from the browser "
+                          "(or press Return to stop)", default="")
+        if link.strip():
+            _get_link(yj, link)
         return None
     shown = courses[:COURSES_SHOWN]
     t = Table("#", "Course", "Term", "Name", box=None)
@@ -97,7 +100,7 @@ def _get_link(yj: YuJa, link: str) -> bool:
     try:
         v, node, a = parse_video_url(link)
     except YujaError as e:
-        ui.warn(str(e))
+        ui.warn(escape(str(e)))
         return False
     opt = _options()
     _run(yj, [pipeline.Target(v, node, a, None, "video")], opt)
@@ -119,7 +122,8 @@ def _options() -> pipeline.Options:
 
 
 def _run(yj: YuJa, targets: list[pipeline.Target], opt: pipeline.Options) -> None:
-    report = pipeline.run(yj, targets, opt)
+    with exclusive_run():
+        report = pipeline.run(yj, targets, opt)
     summary(report)
     folder = opt.library
     if sys.platform == "darwin" and (report.saved or report.transcribed) and Confirm.ask("Open the folder in Finder?",

@@ -113,3 +113,37 @@ def test_dropped_speech_and_surgery():
     assert g.has_speech(db, floor, 10, 20) and not g.has_speech(db, floor, 21, 29)
     replaced = g.splice(words, g.Region(0, 10, "echo"), [Word(3, 4, "new")])
     assert [w.text for w in replaced] == ["new", "bye"]
+
+
+def test_insert_never_duplicates_existing_words():
+    words = [Word(10, 10.4, "And"), Word(10.5, 10.9, "then"), Word(11, 11.3, "I'm"), Word(11.4, 11.8, "going")]
+    region = g.Region(9, 25, "gap")
+    redo = [Word(10.02, 10.4, "And"), Word(10.5, 10.9, "then"), Word(11.0, 11.3, "I'm"), Word(11.4, 11.8, "going"),
+            Word(14, 14.3, "to"), Word(14.4, 14.8, "divide"), Word(15, 15.4, "both"), Word(15.5, 16, "sides.")]
+    out = g.insert(words, region, redo)
+    assert [w.text for w in out] == ["And", "then", "I'm", "going", "to", "divide", "both", "sides."]
+
+
+def test_cut_short_redoes_the_tail_after_a_repetition_stop():
+    ws = [Word(100, 101, "a"), Word(102, 103, "b")]
+    assert g.cut_short(100, 130, "repetition", ws) == g.Region(103, 130, "gap")
+    assert g.cut_short(100, 130, "eos", ws) is None
+    assert g.cut_short(100, 104, "repetition", ws) is None  # nothing meaningful left
+
+
+def test_reading_copy_respects_sentences_and_emphasis():
+    out = clean_for_reading(W("I", "have", "seen", "m.", "M", "is", "my", "threshold.", "It's", "very", "very",
+                              "good."))
+    assert " ".join(w.text for w in out) == "I have seen m. M is my threshold. It's very very good."
+
+
+def test_long_pauses_break_paragraphs_and_are_marked():
+    ws = [Word(0, 0.4, "Before"), Word(0.5, 0.9, "break."), Word(300, 300.4, "After"), Word(300.5, 300.9, "break.")]
+    md = to_markdown(ws, [], {"title": "T"})
+    assert "[0:00:00] Before break." in md and "*[no speech 0:00:00–0:05:00]*" in md and "[0:05:00] After break." in md
+
+
+def test_stretched_words_are_shrunk():
+    from yuja_offline.captions import tidy
+    out = tidy([Word(0, 0.3, "So"), Word(0.4, 11.0, "Okay,"), Word(11.1, 11.4, "right.")])
+    assert all(w.end - w.start <= 1.5 for w in out) and out[1].end == 11.0  # kept next to the following speech

@@ -37,10 +37,28 @@ class Cue:
         return "\n".join(self.lines)
 
 
+MAX_WORD_SECONDS = 1.5
+
+
 def tidy(words: list[Word]) -> list[Word]:
-    """Sorted, non-empty words with end >= start (aligners occasionally emit oddities)."""
+    """Sorted, non-overlapping, plausibly timed words.
+
+    Aligners occasionally stretch a word across a pause ("Okay," lasting 10 s), which would
+    show as a stale subtitle; such words are shrunk to 1 s on the side next to the speech.
+    """
     out = [Word(w.start, max(w.start, w.end), w.text.strip()) for w in words if w.text and w.text.strip()]
     out.sort(key=lambda w: (w.start, w.end))
+    for i, w in enumerate(out):
+        nxt = out[i + 1].start if i + 1 < len(out) else None
+        if nxt is not None and w.end > nxt:
+            w.end = max(w.start, nxt)
+        if w.end - w.start > MAX_WORD_SECONDS:
+            before = w.start - (out[i - 1].end if i else 0.0)
+            after = (nxt if nxt is not None else w.end) - w.end
+            if before > after:
+                w.start = w.end - 1.0
+            else:
+                w.end = w.start + 1.0
     return out
 
 

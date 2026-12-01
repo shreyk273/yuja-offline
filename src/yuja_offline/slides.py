@@ -14,17 +14,25 @@ clean version before anything was drawn on it. Without Apple Vision (non-macOS),
 
 from __future__ import annotations
 
+import functools
+import json
+import logging
 import re
+import subprocess
 import sys
 import tempfile
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import media
 
+log = logging.getLogger(__name__)
 SAMPLE_EVERY = 10.0  # seconds between sampled frames
+OCR_TIMEOUT = 15 * 60  # Apple's Neural Engine occasionally stalls: give up on slides rather than hang
 MIN_CONF = 0.8  # printed slide text scores ~1.0; handwriting 0.3-0.5
+MIN_REAL_WORDS = 0.75  # share of a line's words the spell checker knows; OCR'd handwriting is mostly gibberish
+MIN_PRINTED_SHARE = 0.5  # below this, the lecture is handwritten on a tablet/board: don't use the OCR at all
 MATHY = set("=≤≥<>|[]{}^_/\\∑∫√±×÷→←∈∉⊂⊆∩∪")
 _WORD = re.compile(r"[A-Za-z][A-Za-z0-9'\-]*")
 
@@ -72,6 +80,33 @@ def ocr(path: Path) -> list[Line]:
             out.append(Line(str(cand[0].string()), float(box.size.height),
                             1.0 - float(box.origin.y + box.size.height), float(cand[0].confidence())))
     return sorted(out, key=lambda line: line.top)
+
+
+@functools.cache
+def _known(word: str) -> bool:
+    """Does macOS's spell checker (which knows Markov, Karger, KKT, amortized...) accept this word?"""
+    try:
+        import AppKit
+
+        checker = AppKit.NSSpellChecker.sharedSpellChecker()
+        miss = checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount_(
+            word, 0, "en", False, 0, None)[0]
+        return miss.location >= len(word)
+    except Exception:
+        return True  # no spell checker: don't filter
+
+
+def _real_share(text: str, names: frozenset[str] = frozenset()) -> float:
+    """Share of real words; ``names`` are capitalised words that recur across the slides (Chernoff, Chebyshev)."""
+    words = [w for w in _WORD.findall(text) if len(w) >= 3]
+    return sum(w.lower() in names or _known(w) for w in words) / len(words) if words else 0.0
+
+
+def _recurring_names(texts: list[str]) -> frozenset[str]:
+    seen: Counter[str] = Counter()
+    for t in set(texts):
+        seen.update({w.lower() for w in _WORD.findall(t) if w[:1].isupper()})
+    return frozenset(w for w, n in seen.items() if n >= 2)
 
 
 def _printed(lines: list[Line]) -> list[Line]:
@@ -127,6 +162,12 @@ def extract(video: Path, stream: int = 0, every: float = SAMPLE_EVERY) -> list[S
     with tempfile.TemporaryDirectory() as td:
         shots = media.frames(video, Path(td), every, stream)
         pages = [_printed(ocr(path)) for _, path in shots]  # Vision already uses the Neural Engine
+    every_line = [line.text for page in pages for line in page]
+    names = _recurring_names(every_line)
+    if every_line and sum(_real_share(t, names) >= MIN_REAL_WORDS for t in every_line) < MIN_PRINTED_SHARE * len(
+            every_line):
+        return []  # handwriting (tablet / board): the OCR would be gibberish and mislead the transcript
+    pages = [[line for line in page if _real_share(line.text, names) >= MIN_REAL_WORDS] for page in pages]
     slides: list[Slide] = []
     prev: set[str] = set()
     for (t, _), lines in zip(shots, pages):
@@ -172,13 +213,17 @@ def context_terms(slides: list[Slide], limit_chars: int = 700) -> str:
             add(t)
     counts: Counter[str] = Counter()
     spelled: dict[str, str] = {}
+    lines_with: Counter[str] = Counter()
+    for line in {line for s in slides for line in s.lines}:
+        lines_with.update({w.lower() for w in _WORD.findall(line)})
     for s in slides:
         for line in s.lines:
             if sum(not (c.isalnum() or c in " -'’:,.()") for c in line) > 2:  # formula line
                 continue
             for w in _WORD.findall(line):
                 lw = w.lower()
-                if len(lw) >= 4 and lw not in STOP:
+                # a real word, or a name the spell checker doesn't know (Chernoff) that recurs on the slides
+                if len(lw) >= 4 and lw not in STOP and (_known(w) or (w[0].isupper() and lines_with[lw] >= 2)):
                     counts[lw] += 1
                     if w[0].isupper():
                         spelled.setdefault(lw, w)
@@ -191,3 +236,49 @@ def context_terms(slides: list[Slide], limit_chars: int = 700) -> str:
         out.append(p)
         size += len(p) + 2
     return ", ".join(out)
+
+
+# ---------------------------------------------------------------- isolated entry points
+def _best_track(video: Path) -> list[Slide]:
+    n = media.probe(video).video
+    if not n:
+        return []
+    return extract(video, 0 if n == 1 else max(range(n), key=lambda i: text_amount(video, i)))
+
+
+def _child(args: list[str], timeout: float):
+    """Run this module in a child process (so a stalled Vision call can be killed); None on any failure."""
+    try:
+        cp = subprocess.run([sys.executable, "-m", "yuja_offline.slides", *args], capture_output=True, text=True,
+                            timeout=timeout, stdin=subprocess.DEVNULL)
+        if cp.returncode == 0:
+            return json.loads(cp.stdout)
+        log.warning("slide reading failed: %s", cp.stderr[-500:])
+    except subprocess.TimeoutExpired:
+        log.warning("slide reading timed out after %.0f s; continuing without slides", timeout)
+    except (OSError, ValueError) as e:
+        log.warning("slide reading failed: %s", e)
+    return None
+
+
+def read(video: Path, timeout: float = OCR_TIMEOUT) -> list[Slide]:
+    """Slides of the angle showing the most text. Never raises, never hangs: [] if anything goes wrong."""
+    if not available():
+        return []
+    data = _child(["read", str(video)], timeout)
+    try:
+        return [Slide(**d) for d in data] if isinstance(data, list) else []
+    except TypeError:
+        return []
+
+
+def amounts(videos: list[Path], timeout: float = 120) -> list[int]:
+    """Printed-text amount per file (to put the slides angle first). Zeros if anything goes wrong."""
+    data = _child(["amounts", *map(str, videos)], timeout) if available() else None
+    return data if isinstance(data, list) and len(data) == len(videos) else [0] * len(videos)
+
+
+if __name__ == "__main__":  # python -m yuja_offline.slides read <video> | amounts <video>...
+    cmd, files = sys.argv[1], [Path(a) for a in sys.argv[2:]]
+    out = [asdict(x) for x in _best_track(files[0])] if cmd == "read" else [text_amount(f) for f in files]
+    print(json.dumps(out))

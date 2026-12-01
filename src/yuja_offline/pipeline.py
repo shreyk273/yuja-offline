@@ -19,7 +19,7 @@ from pathlib import Path
 
 from rich.markup import escape
 
-from . import __version__, captions, markdown, media, ui
+from . import __version__, asr_guard, captions, markdown, media, ui
 from . import slides as slides_mod
 from . import transcribe as asr
 from .download import download, download_hls
@@ -118,13 +118,8 @@ def _order_angles(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info
     audio = [f for f in files if not infos[f[1]].video]
     video = [f for f in files if infos[f[1]].video]
     if len(video) > 1:
-        def score(f: tuple[Stream, Path]) -> tuple[bool, int]:
-            try:
-                text = slides_mod.text_amount(f[1]) if slides_mod.available() else 0
-            except Exception:
-                text = 0
-            return f[0].screen, text
-        video.sort(key=score, reverse=True)
+        text = dict(zip([p for _, p in video], slides_mod.amounts([p for _, p in video]), strict=True))
+        video.sort(key=lambda f: (f[0].screen, text[f[1]]), reverse=True)
     return audio + video
 
 
@@ -189,16 +184,8 @@ def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
 
 # --------------------------------------------------------------------------- transcribe
 def read_slides(path: Path) -> list:
-    """OCR the video track that shows the most text. Best effort: never raises."""
-    try:
-        n = media.probe(path).video
-        if not n or not slides_mod.available():
-            return []
-        track = 0 if n == 1 else max(range(n), key=lambda i: slides_mod.text_amount(path, i))
-        return slides_mod.extract(path, track)
-    except Exception:
-        log.exception("slide OCR failed for %s", path)
-        return []
+    """Best effort: never raises, never hangs (OCR runs in a child process with a time limit)."""
+    return slides_mod.read(path)
 
 
 def build_context(course: Course | None, folder: Path, extra: str, slides: list) -> str:
@@ -226,9 +213,13 @@ def write_transcript(stem: Path, words: list, slides: list, meta: dict) -> None:
         ensure_ascii=False, indent=1))
 
 
-def transcribe_file(src: Path, work: Path, context: str) -> tuple[list, dict]:
-    with ui.status("preparing audio…"):
-        wav = media.to_asr_wav(src, work / "asr.wav")
+def prepare(src: Path, work: Path) -> tuple[list, Path]:
+    """Slides + 16 kHz WAV for one recording. Runs ahead of time, while the previous lecture is transcribed."""
+    work.mkdir(parents=True, exist_ok=True)
+    return read_slides(src), media.to_asr_wav(src, work / "asr.wav")
+
+
+def transcribe_file(src: Path, wav: Path, context: str) -> tuple[list, dict]:
     t0 = time.time()
     with ui.fraction("transcribing") as update:
         words, meta = asr.transcribe(wav, context=context, on_progress=update)
@@ -238,14 +229,13 @@ def transcribe_file(src: Path, work: Path, context: str) -> tuple[list, dict]:
     return kept, meta
 
 
-def transcribe_job(job: Job, slides: list, opt: Options) -> None:
+def transcribe_job(job: Job, prepared: tuple[list, Path], opt: Options) -> None:
     course = job.target.course
-    work = job.folder.work_dir(job.target.video_pid)
-    work.mkdir(parents=True, exist_ok=True)
+    slides, wav = prepared
     try:
         if slides:
             ui.info(f"  read {len(slides)} slide views")
-        words, meta = transcribe_file(job.media_file, work, build_context(course, job.folder.path, opt.context, slides))
+        words, meta = transcribe_file(job.media_file, wav, build_context(course, job.folder.path, opt.context, slides))
         meta.update(title=job.title, date=job.date, duration=int(media.probe(job.media_file).duration),
                     video_pid=job.target.video_pid, source=f"YuJa video {job.target.video_pid}",
                     course=course.code if course else "", course_name=course.name if course else "",
@@ -261,7 +251,7 @@ def transcribe_job(job: Job, slides: list, opt: Options) -> None:
                           engine=meta.get("engine", ""))
         job.folder.write_digest(course.code if course and course.code else job.folder.path.name)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(job.folder.work_dir(job.target.video_pid), ignore_errors=True)
     repairs = len(meta.get("repairs") or [])
     ui.ok(f"transcript ready in {meta['seconds'] / 60:.1f} min → {escape(job.name)}.md"
           + (f" ({repairs} passage(s) re-checked)" if repairs else "") + ("" if words else " (no speech found)"))
@@ -334,13 +324,14 @@ def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:
     if asr.default_engine() is None:
         ui.warn(asr.unavailable_reason())
         return
-    # The next lecture's slides are read (Neural Engine) while this one is transcribed (GPU).
+    # The next lecture is prepared (slides on the Neural Engine, audio by ffmpeg) while this one is transcribed.
     with ThreadPoolExecutor(max_workers=1) as ocr:
         pending: dict[int, Future] = {}
         for i, job in enumerate(todo):
             for k in (i, i + 1):
                 if k < len(todo) and k not in pending:
-                    pending[k] = ocr.submit(read_slides, todo[k].media_file)
+                    nxt = todo[k]
+                    pending[k] = ocr.submit(prepare, nxt.media_file, nxt.folder.work_dir(nxt.target.video_pid))
             ui.info(f"[bold]Transcribing[/] {escape(job.name)}" + (f"  ({i + 1}/{len(todo)})" if len(todo) > 1 else ""))
             try:
                 transcribe_job(job, pending.pop(i).result(), opt)

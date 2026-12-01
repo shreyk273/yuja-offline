@@ -22,7 +22,7 @@ from rich.table import Table
 from . import __version__, auth, interactive, media, pipeline, slides, ui
 from . import transcribe as asr
 from .errors import NotSignedIn, YujaError, YujaOfflineError
-from .paths import data_dir, default_library, load_config, log_path, save_config
+from .paths import data_dir, default_library, exclusive_run, load_config, log_path, save_config
 from .yuja import YuJa, parse_video_url
 
 app = typer.Typer(add_completion=False, help=__doc__, invoke_without_command=True,
@@ -62,7 +62,7 @@ def login(site: Annotated[str | None, typer.Argument(
     cfg = load_config()
     site = site or cfg.get("base_url") or typer.prompt("Your school's YuJa address (e.g. yourschool.yuja.com)")
     base = auth.sign_in(site)
-    ui.ok(f"Signed in to {base}. Next:  yuja courses")
+    ui.ok(f"Signed in to {escape(base)}. Next:  yuja courses")
 
 
 @app.command()
@@ -134,7 +134,8 @@ def get(
             plan += _resolve(yj, t, pick, last, since, library)
         except YujaError as e:
             ui.warn(f"{escape(t)}: {escape(str(e))}")
-    interactive.summary(pipeline.run(yj, plan, opt))
+    with exclusive_run():
+        interactive.summary(pipeline.run(yj, plan, opt))
 
 
 def _resolve(yj: YuJa, target: str, pick: str, last: int | None, since: str | None, library: Path
@@ -172,6 +173,11 @@ def transcribe_cmd(
     """Transcribe local files: writes .srt / .vtt / .md / .words.json next to each."""
     if asr.default_engine() is None:
         raise YujaOfflineError(asr.unavailable_reason())
+    with exclusive_run():
+        _transcribe_files(files, context)
+
+
+def _transcribe_files(files: list[Path], context: str) -> None:
     for f in files:
         ui.info(f"[bold]{escape(f.name)}[/]")
         try:
@@ -182,9 +188,9 @@ def transcribe_cmd(
             stem = f.parent / f.stem
             if any((f.parent / f"{f.stem}{ext}").exists() for ext in pipeline.TRANSCRIPT_EXTS) and not _ours(stem):
                 stem = f.parent / f"{f.stem} (transcript)"  # never overwrite the user's own notes
-            sl = pipeline.read_slides(f) if info.video else []
             with tempfile.TemporaryDirectory() as td:
-                words, meta = pipeline.transcribe_file(f, Path(td), ". ".join(
+                sl, wav = pipeline.prepare(f, Path(td))
+                words, meta = pipeline.transcribe_file(f, wav, ". ".join(
                     x for x in (context, slides.context_terms(sl)) if x))
             meta.update(title=f.stem, duration=int(info.duration))
             pipeline.write_transcript(stem, words, sl, meta)
@@ -320,5 +326,5 @@ def main() -> None:
             sys.exit(e.exit_code)
         log.exception("unexpected error")
         ui.error(escape(f"Something unexpected went wrong ({type(e).__name__}: {e})."))
-        ui.info(f"Details were saved to {log_path()}. Running the command again usually resumes fine.")
+        ui.info(f"Details were saved to {escape(str(log_path()))}. Running the command again usually resumes fine.")
         sys.exit(1)

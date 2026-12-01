@@ -25,7 +25,7 @@ If macOS says it "cannot verify" Install.command, see **READ ME FIRST.txt**.
 | | Apple Silicon (M1+), macOS 14+ | Intel Mac, or macOS 13 |
 |---|---|---|
 | Download lectures | ✓ | ✓ |
-| Transcripts and slide reading | ✓ (one-time ~8.4 GB model download) | slide reading only |
+| Transcripts and slide reading | ✓ (one-time model download: 8.4 GB; 3.7 GB on 8 GB Macs) | slide reading only |
 
 ## Use
 

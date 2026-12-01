@@ -35,3 +35,51 @@ def test_dead_mic_falls_back_to_camera_audio(tmp_path):
     assert pipeline._pick_audio([(S(2, False), make("v.mp4", "-f", "lavfi", "-i", "testsrc=duration=2", "-c:v",
                                                     "libx264", "-pix_fmt", "yuv420p"))],
                                 {tmp_path / "v.mp4": media.Info(2, 1, 0)}, 2.0) == (None, "none")
+
+
+def test_transcribe_job_end_to_end_with_fake_engine(tmp_path, monkeypatch):
+    """The whole transcription path (prepare -> engine -> silence filter -> outputs -> state -> digest)."""
+    from yuja_offline import transcribe as asr
+    from yuja_offline.captions import Word
+    from yuja_offline.library import CourseFolder
+    from yuja_offline.yuja import Course
+
+    folder = CourseFolder(tmp_path / "lib" / "C")
+    name = folder.name(7, "Lecture 3.1 Intro", "2026-01-01")
+    mp4 = folder.file(name, ".mp4")
+    media.run(["-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5:duration=6", "-f", "lavfi", "-i",
+               "sine=frequency=300:duration=3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+               str(mp4)], "make")  # 3 s of tone, then 3 s of silence
+    folder.update(7, media=mp4.name, has_video=True, audio="ok")
+
+    def fake(wav, *, engine=None, context="", on_progress=None):
+        assert wav.exists() and "Introduction to Biology" in context
+        on_progress and on_progress(1.0)
+        return [Word(0.2, 0.6, "Hello"), Word(0.7, 1.0, "class."), Word(4.5, 5.0, "phantom")], {
+            "engine": "fake", "model": "org/fake-1"}
+
+    monkeypatch.setattr(asr, "transcribe", fake)
+    course = Course(1, "BIOH1", "BIOH1-01", "2026 Fall", "Introduction to Biology", 0)
+    job = pipeline.Job(pipeline.Target(7, course=course), folder, name, mp4, "Lecture 3.1 Intro", "2026-01-01", "ok")
+    prepared = pipeline.prepare(mp4, folder.work_dir(7))
+    pipeline.transcribe_job(job, prepared, pipeline.Options(library=tmp_path / "lib"))
+
+    md = folder.file(name, ".md").read_text()
+    assert "Hello class." in md and "phantom" not in md  # word inside the silent tail was dropped
+    assert folder.file(name, ".srt").exists() and folder.file(name, ".words.json").exists()
+    assert '"generator": "yuja-offline' in folder.file(name, ".words.json").read_text()
+    assert folder.entry(7)["transcript"] == "done" and not folder.work_dir(7).exists()
+    assert (folder.path / "_All lectures - BIOH1-01.md").exists()
+    assert "Subtitle" in media.run(["-i", str(mp4), "-f", "null", "-"], "read").stderr
+
+
+def test_slide_reading_never_hangs_or_raises(tmp_path, monkeypatch):
+    from yuja_offline import slides
+
+    assert slides.read(tmp_path / "missing.mp4") == []  # child fails cleanly
+    clip = tmp_path / "v.mp4"
+    media.run(["-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=5:duration=30", "-c:v", "libx264", "-pix_fmt",
+               "yuv420p", str(clip)], "make")
+    assert slides.read(clip, timeout=0.01) == []  # stalled child is killed, no slides
+    assert slides.amounts([clip, clip], timeout=0.01) == [0, 0]
+    assert isinstance(slides.read(clip), list)  # the real thing works end to end

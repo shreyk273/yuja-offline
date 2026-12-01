@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 APP = "yuja-offline"
@@ -57,3 +60,31 @@ def default_library() -> Path:
     if lib := load_config().get("library"):
         return Path(lib).expanduser()
     return Path.home() / ("Movies" if sys.platform == "darwin" else "Videos") / "YuJa"
+
+
+@contextmanager
+def exclusive_run() -> Iterator[None]:
+    """One yuja download/transcription at a time (they would fight over files and memory), Mac kept awake."""
+    import fcntl
+
+    from .errors import YujaOfflineError
+
+    lock = open(data_dir() / "run.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise YujaOfflineError("Another yuja download is already running. Let it finish, then try again.") from None
+    awake = None
+    if sys.platform == "darwin":  # long batches: no idle sleep while we work (ends with this process)
+        try:
+            awake = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        if awake:
+            awake.terminate()
+        lock.close()

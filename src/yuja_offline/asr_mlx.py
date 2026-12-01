@@ -18,30 +18,41 @@ from .errors import TranscriptionUnavailable
 from .transcribe import ProgressFn, restore_punctuation
 
 MODEL = "Qwen/Qwen3-ASR-1.7B"
-DRAFT = "Qwen/Qwen3-ASR-0.6B"  # speculative decoding: identical output, ~20% faster, +1.9 GB of memory
+SMALL = "Qwen/Qwen3-ASR-0.6B"  # also the speculative-decoding draft: identical output, ~20% faster
 ALIGNER = "Qwen/Qwen3-ForcedAligner-0.6B"
-MODELS_GB = 8.4  # all three, downloaded once into the Hugging Face cache
 SAMPLE_RATE = 16_000
+
+
+def _plan() -> tuple[str, str | None, tuple[str, ...], float]:
+    """(model, draft, files to download, download GB) for this Mac's memory.
+
+    16 GB+: the 1.7B model with the 0.6B as draft (best accuracy). 8 GB Macs can't hold that
+    (6.5 GB+ resident), so they use the 0.6B alone.
+    """
+    if _ram_gb() > 12:
+        return MODEL, SMALL, (MODEL, SMALL, ALIGNER), 8.4
+    return SMALL, None, (SMALL, ALIGNER), 3.7
 
 
 def _ram_gb() -> float:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
 
 
-def _ensure_models() -> None:
+def _ensure_models(files: tuple[str, ...], size_gb: float) -> None:
     """Explain (and check disk space for) the one-time model download."""
     hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
-    missing = [m for m in (MODEL, DRAFT, ALIGNER) if not (hub / f"models--{m.replace('/', '--')}").exists()]
+    missing = [m for m in files if not (hub / f"models--{m.replace('/', '--')}" / "snapshots").exists()]
     if not missing:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")  # cached: don't contact huggingface.co at all
         return
     hub.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(hub).free / 1e9
-    if free < MODELS_GB + 2:
-        raise TranscriptionUnavailable(f"The speech models need about {MODELS_GB + 2:.0f} GB of free disk space "
+    if free < size_gb + 2:
+        raise TranscriptionUnavailable(f"The speech models need about {size_gb + 2:.0f} GB of free disk space "
                                        f"(only {free:.0f} GB free). Free some space, or use --no-transcribe.")
     from . import ui
 
-    ui.info(f"  first transcription: downloading the speech models (about {MODELS_GB:.0f} GB, one time only)…")
+    ui.info(f"  first transcription: downloading the speech models (about {size_gb:.0f} GB, one time only)…")
 
 
 def read_wav(path: Path):
@@ -66,11 +77,11 @@ def _words(result, offset: float = 0.0) -> list[Word]:
 def transcribe(wav: Path, context: str, on_progress: ProgressFn | None = None) -> tuple[list[Word], dict]:
     from mlx_qwen3_asr import ForcedAligner, Session
 
-    _ensure_models()
+    model, draft, files, size_gb = _plan()
+    _ensure_models(files, size_gb)
     audio = read_wav(wav)
     duration = len(audio) / SAMPLE_RATE
-    draft = DRAFT if _ram_gb() > 12 else None  # 8 GB Macs: skip the draft model to save memory
-    session = Session(MODEL)
+    session = Session(model)
     aligner = ForcedAligner(ALIGNER)
     echo = guard.Echo(context)
 
@@ -87,31 +98,36 @@ def transcribe(wav: Path, context: str, on_progress: ProgressFn | None = None) -
     first = decode(audio, context, first_pass_progress)
     words = _words(first)
 
-    # Regions to redo: bad chunks, then real speech the first pass skipped.
-    regions = [guard.Region(float(c["start"]), float(c["end"]), why)
-               for c in (first.chunks or [])
-               if (why := guard.suspicious(c.get("text", ""), c.get("finish_reason"), echo))]
     db, floor = guard.speech_frames(audio, SAMPLE_RATE)
-    regions += guard.dropped_speech(words, db, floor, duration)
+    chunks = first.chunks or []
+    repairs: list[dict] = []
 
-    repairs = []
-    for i, region in enumerate(sorted(regions, key=lambda r: r.start)):
+    def repair(region: guard.Region) -> None:
+        nonlocal words
         if region.reason != "gap" and not guard.has_speech(db, floor, region.start, region.end):
             new = []  # echo/loop over silence: nothing was said, and re-decoding would invent something
         else:
             a, b = int(region.start * SAMPLE_RATE), int(region.end * SAMPLE_RATE)
-            redo = decode(audio[a:b], "")
-            new = guard.scrub(_words(redo, offset=region.start), guard.Echo(""))
+            new = guard.scrub(_words(decode(audio[a:b], ""), offset=region.start), guard.Echo(""))
         before = sum(region.start <= w.start < region.end for w in words)
         words = guard.insert(words, region, new) if region.reason == "gap" else guard.splice(words, region, new)
-        after = sum(region.start <= w.start < region.end for w in words)
-        repairs.append({"start": round(region.start, 2), "end": round(region.end, 2),
-                        "reason": region.reason, "words_before": before, "words_after": after})
-        if on_progress:
-            on_progress(0.92 + 0.08 * (i + 1) / len(regions))
+        repairs.append({"start": round(region.start, 2), "end": round(region.end, 2), "reason": region.reason,
+                        "words_before": before, "words_after": sum(region.start <= w.start < region.end for w in words)})
+
+    # 1) chunks that went wrong (echoed the hint, looped, hit the token limit) are decoded again without the hint
+    for c in chunks:
+        if why := guard.suspicious(c.get("text", ""), c.get("finish_reason"), echo):
+            repair(guard.Region(float(c["start"]), float(c["end"]), why))
+    if on_progress:
+        on_progress(0.95)
+    # 2) then, on the repaired words: speech the decoder skipped (stopped on a repeated phrase, or dropped)
+    gaps = [r for c in chunks if (r := guard.cut_short(float(c["start"]), float(c["end"]), c.get("finish_reason"),
+                                                       words))]
+    for region in sorted(gaps + guard.dropped_speech(words, db, floor, duration), key=lambda r: r.start):
+        repair(region)
 
     words = guard.scrub(words, echo)  # last line of defence
     if on_progress:
         on_progress(1.0)
-    return words, {"engine": "qwen3-asr-mlx", "model": MODEL, "draft": draft, "context": context,
+    return words, {"engine": "qwen3-asr-mlx", "model": model, "draft": draft, "context": context,
                    "repairs": repairs}

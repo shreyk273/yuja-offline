@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from glob import escape as glob_escape
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -19,6 +20,7 @@ from . import markdown
 STATE_FILE = ".yuja-offline.json"
 WORK_DIR = ".streams"  # raw per-stream downloads, deleted when a lecture is finished
 MAX_NAME_BYTES = 120  # leaves room for suffixes like ".words.json" under APFS's 255-byte limit
+DIGEST_PART_CHARS = 450_000  # ~120k tokens: what a chat with a large context window takes in one go
 
 
 def safe_name(text: str, fallback: str = "untitled") -> str:
@@ -117,14 +119,26 @@ class CourseFolder:
         return not want_transcript or transcript_finished(e)
 
     # ---- course digest -----------------------------------------------------
-    def write_digest(self, heading: str) -> Path | None:
+    def write_digest(self, heading: str) -> list[Path]:
+        """Every transcript of the course in posting order, split into parts an AI chat can take whole."""
         lectures = []
         for e in sorted(self.state.values(), key=lambda e: e.get("posted", "")):
             md = self.path / f"{e.get('stem', '')}.md"
             if transcript_finished(e) and md.exists():
                 lectures.append((e["stem"], md.read_text(encoding="utf-8")))
-        if not lectures:
-            return None
-        dest = self.path / f"_All lectures - {safe_name(heading)}.md"
-        write_text_atomic(dest, markdown.course_digest(heading, lectures))
-        return dest
+        base = f"_All lectures - {safe_name(heading)}"
+        for old in self.path.glob(f"{glob_escape(base)}*.md"):
+            old.unlink()
+        parts: list[list[tuple[str, str]]] = []
+        for lec in lectures:
+            if not parts or sum(len(t) for _, t in parts[-1]) + len(lec[1]) > DIGEST_PART_CHARS:
+                parts.append([])
+            parts[-1].append(lec)
+        out = []
+        for n, part in enumerate(parts, 1):
+            name = base if len(parts) == 1 else f"{base} (part {n} of {len(parts)})"
+            dest = self.path / f"{name}.md"
+            write_text_atomic(dest, markdown.course_digest(heading if len(parts) == 1 else
+                                                           f"{heading} (part {n} of {len(parts)})", part))
+            out.append(dest)
+        return out

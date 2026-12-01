@@ -192,7 +192,9 @@ def insert(words: list[Word], region: Region, new: list[Word]) -> list[Word]:
     otherwise come back as a lone "Okay." that was never dropped in the first place.
     """
     pad = 0.2
-    fresh = [w for w in new if region.start + pad <= w.start < region.end - pad]
+    taken = [(w.start - 0.05, w.end + 0.05) for w in words if w.end > region.start and w.start < region.end]
+    fresh = [w for w in new if region.start + pad <= w.start < region.end - pad
+             and not any(a < w.end and w.start < b for a, b in taken)]  # never duplicate existing words
     real = [w for w in fresh if norm(w.text) not in FILLERS]
     if len(real) < GAP_MIN_WORDS and len(real) < GAP_MIN_RATE * (region.end - region.start):
         return words
@@ -225,3 +227,14 @@ def drop_in_silence(words: list[Word], spans: list[tuple[float, float]], margin:
         return words
     inner = [(a + margin, b - margin) for a, b in spans if b - a > 2 * margin]
     return [w for w in words if not any(a <= w.start and w.end <= b for a, b in inner)]
+
+
+def cut_short(start: float, end: float, finish_reason: str | None, words: list[Word]) -> Region | None:
+    """A chunk whose decoding stopped on a repeated phrase loses everything after it: redo that tail.
+
+    Lecturers often restart a sentence, which the decoder's loop detector mistakes for a loop.
+    """
+    if finish_reason != "repetition":
+        return None
+    last = max((w.end for w in words if start <= w.start < end), default=start)
+    return Region(last, end, "gap") if end - last >= 3.0 else None
