@@ -35,6 +35,8 @@ def test_not_a_video_link(bad):
     ("media.example.edu", ["https://media.example.edu"]),
     ("https://media.example.edu/V/Video?v=1", ["https://media.example.edu"]),
     ("media.example.edu/P/VideoManagement", ["https://media.example.edu"]),
+    ("http://media.example.edu", ["https://media.example.edu"]),  # never plain http
+    ("https://[::1", []),
 ])
 def test_site_candidates(text, expected):
     assert site_candidates(text) == expected

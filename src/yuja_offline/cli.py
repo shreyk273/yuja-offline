@@ -342,8 +342,8 @@ def main() -> None:
     try:
         _setup_logging()
         data_dir()
-    except OSError:
-        pass
+    except OSError:  # no log file: stay quiet rather than letting logging print to the terminal
+        logging.getLogger().addHandler(logging.NullHandler())
     try:
         code = app(standalone_mode=False)
         if code == 130:  # click turns Ctrl-C into an exit code in this mode

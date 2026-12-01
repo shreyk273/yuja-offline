@@ -63,8 +63,11 @@ def looks_signed_in(body: str) -> bool:
 def site_candidates(text: str) -> list[str]:
     t = text.strip().strip("/")
     if "://" in t:
-        u = urlparse(t)
-        return [f"{u.scheme}://{u.netloc}"]
+        try:
+            u = urlparse(t)
+        except ValueError:  # e.g. a malformed IPv6 address: just no candidates
+            return []
+        return [f"https://{u.netloc}"] if u.netloc else []
     host = t.split("/")[0]
     if "." in host:
         return [f"https://{host}"]
