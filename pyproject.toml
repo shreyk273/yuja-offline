@@ -1,0 +1,27 @@
+[project]
+name = "yuja-offline"
+version = "0.1.0"
+description = "Download your YuJa lecture recordings for offline viewing and re-transcribe them locally with state-of-the-art open speech models."
+authors = [
+    { name = "Shreyansh", email = "189843244+shreyk273@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+license = "MIT"
+readme = "README.md"
+dependencies = [
+    "httpx>=0.29.0",
+    "mlx-qwen3-asr>=0.4.4 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "playwright>=1.65.2",
+    "rich>=15.0.0",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+yuja = "yuja_offline:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[project.optional-dependencies]
+parakeet = ["mlx-audio>=0.3; sys_platform == 'darwin' and platform_machine == 'arm64'"]

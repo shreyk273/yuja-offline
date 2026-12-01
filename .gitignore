@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+
+# Never commit course media, transcripts or sessions
+*.mp4
+*.m4a
+*.m3u8
+*.ts
+*.wav
+*.srt
+*.vtt
+*.words.json
+cookies*.txt
+cookies*.json
+browser-profile/
+downloads/
+library/
