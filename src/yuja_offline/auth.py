@@ -73,15 +73,21 @@ def site_candidates(text: str) -> list[str]:
 
 def find_site(text: str) -> str:
     """Normalise what the user typed into a YuJa site origin, checking that it really is YuJa."""
+    if not (text or "").strip():
+        raise YujaOfflineError("Type your school's YuJa address, e.g. yourschool.yuja.com.")
     for origin in site_candidates(text):
         try:
             r = httpx.get(origin, follow_redirects=True, timeout=20, headers={"User-Agent": USER_AGENT})
-        except httpx.HTTPError:
+        except Exception:  # bad address, DNS failure, TLS error, timeout...
             continue
         if r.status_code < 500 and "yuja" in r.text.lower():
+            final = urlparse(str(r.url))
+            # A vanity address may forward to the real site; SSO pages live elsewhere, so only follow to YuJa hosts.
+            if final.scheme == "https" and final.netloc and ("yuja" in final.netloc or final.netloc == urlparse(origin).netloc):
+                return f"https://{final.netloc}"
             return origin
-    raise YujaOfflineError(f"Couldn't find a YuJa site at “{text}”. Use the address you see in the browser when "
-                           "you watch a lecture, e.g. yourschool.yuja.com or media.yourschool.edu.")
+    raise YujaOfflineError(f"Couldn't find a YuJa site at “{text.strip()}”. Use the address you see in the browser "
+                           "when you watch a lecture, e.g. yourschool.yuja.com or media.yourschool.edu.")
 
 
 # --------------------------------------------------------------------------- browser
@@ -220,6 +226,7 @@ def login(base_url: str) -> dict:
                 if time.time() > deadline:
                     raise YujaOfflineError("Gave up waiting for sign-in after 15 minutes. Run `yuja login` again.")
                 time.sleep(2)
+            _save(ctx.cookies(), base_url)  # keep the session even if the window is closed right away
             # Visit the media library once: its first request reveals how to list course channels.
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
@@ -244,6 +251,7 @@ def login(base_url: str) -> dict:
 
 def refresh(base_url: str) -> bool:
     """Renew the YuJa session headlessly with the saved profile (≤ ~30 s). True if it worked. Never raises."""
+    profile_dir("chrome")  # migrates a pre-1.0 profile so it can be reused here
     if not any(profile_root().glob("*/Default")):
         return False
     try:

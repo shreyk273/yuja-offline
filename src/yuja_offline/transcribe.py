@@ -73,6 +73,7 @@ def unavailable_reason() -> str:
             return "Transcription needs an Apple Silicon Mac (M1 or newer); downloading still works."
         if int((platform.mac_ver()[0] or "0").split(".")[0]) < 14:
             return "Transcription needs macOS 14 (Sonoma) or newer; downloading still works."
+        return "The speech engine isn't installed (e.g. after a macOS upgrade): run the installer again."
     return "No speech engine is installed on this computer; downloading still works."
 
 

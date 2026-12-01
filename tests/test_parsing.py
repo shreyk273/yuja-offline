@@ -49,3 +49,20 @@ def test_selection():
     assert parse_selection("9-7", 10) == [7, 8, 9]
     with pytest.raises(ValueError):
         parse_selection("first", 5)
+
+
+def test_find_course_ranking():
+    from yuja_offline.yuja import Course, YuJa
+
+    courses = [Course(1, "", "BIOH1-01", "2026 Fall Quarter", "Introduction to Biology", 300),
+               Course(2, "", "BIOH1-01", "2025 Winter Quarter", "Data Structures", 100),
+               Course(3, "", "BIOH-02", "2026 Fall Quarter", "Beginning Programming in Python", 200),
+               Course(4, "", "AM-10-01", "2023 Fall Quarter", "Mathematical Methods", 50)]
+    yj = YuJa.__new__(YuJa)
+    yj.courses = lambda: courses
+    assert yj.find_course("BIOH1").node_pid == 1  # most recent offering
+    assert yj.find_course("BIOH").node_pid == 3  # not BIOH1
+    assert yj.find_course("BIOH1 2025 Winter").node_pid == 2  # an older offering by term
+    assert yj.find_course("Mathematical Methods").node_pid == 4  # by name
+    with pytest.raises(YujaError):
+        yj.find_course("BIO 999")

@@ -22,10 +22,14 @@ password needed.
 
 If macOS says it "cannot verify" Install.command, see **READ ME FIRST.txt**.
 
-| | Apple Silicon (M1+), macOS 14+ | Intel Mac, or macOS 13 |
+| | Apple Silicon (M1+), macOS 14+ | Intel Mac, or macOS 13 and older |
 |---|---|---|
 | Download lectures | ✓ | ✓ |
-| Transcripts and slide reading | ✓ (one-time model download: 8.4 GB; 3.7 GB on 8 GB Macs) | slide reading only |
+| Transcripts, slide reading, AI-ready Markdown | ✓ (one-time model download: 8.4 GB; 3.7 GB on 8 GB Macs) | — |
+
+Transcription is set up for lectures in English.
+
+**Uninstall:** double-click **Uninstall.command** (or `bash uninstall.sh`). Your downloaded lectures are kept.
 
 ## Use
 
@@ -41,6 +45,7 @@ yuja lectures "BIOH1"             # what's in a course, and what you already hav
 
 yuja get "BIOH1"                  # every lecture of the course (skips what you have)
 yuja get "BIOH1" --pick new       # only new ones   (also: --pick "last 3", --pick "1,4,6-9")
+yuja get "BIOH1 2025 Winter"      # an older offering of the same course
 yuja get "BIOH1" --no-transcribe  # videos only
 yuja get "BIOH1" --audio-only     # small files: audio + transcript
 yuja get "https://yourschool.yuja.com/V/Video?v=…&node=…"   # one video, by its link
@@ -65,7 +70,12 @@ BIOH1 01 2026-11-24.yuja.srt       YuJa's own captions, for comparison
 vocab.txt                            optional: course jargon, one term per line
 ```
 
-**Several camera angles:** each becomes a video track; switch with *Video → Video Track* in VLC or IINA.
+**Several camera angles:** each becomes a video track; switch with *Video → Video Track* in VLC or IINA. The
+angle showing the slides is put first, since QuickTime only plays the first one.
+
+**Signing in again:** YuJa signs you out after about 30 idle minutes. If you're at the keyboard, the sign-in
+window simply opens again and the download continues; otherwise `yuja login` and run the same command.
+Finished work is never redone.
 
 **Using a transcript with an AI:** drag the lecture's `.md` (about 16k tokens for 95 minutes) or the course's
 `_All lectures` file into the chat. The header tells the AI what it is reading; `[h:mm:ss]` marks let it
@@ -79,17 +89,21 @@ to the course folder or pass `--context "Dijkstra, amortized, …"`.
 YuJa's own web player calls a handful of JSON endpoints after you sign in. This tool calls the same ones
 with your session, so it can only reach recordings your account can already watch (see `yuja.py`).
 
-Transcription runs Qwen3-ASR over ~30 s chunks with the slide terms as a hint, then double-checks itself:
-chunks where the model echoed the hint, looped or stopped early, and stretches where the microphone hears
-speech but no words came out, are decoded again without the hint (see `asr_guard.py`).
+Transcription runs Qwen3-ASR (1.7B on Macs with 16 GB or more, 0.6B on 8 GB Macs) over ~30 s chunks with
+the slide terms as a hint, then double-checks itself: chunks where the model echoed the hint, looped or
+stopped early, and stretches where the microphone hears speech but no words came out, are decoded again
+without the hint, and anything "heard" during dead silence is dropped (see `asr_guard.py`). Slide text is
+read with Apple Vision in a separate, time-limited process; handwriting that OCR turns into gibberish is
+filtered out with the macOS spell checker.
 
 Your session lives in `~/Library/Application Support/yuja-offline/` (private to your user), never in the
 library or this repo. Logs: `~/Library/Logs/yuja-offline.log` (signed links and tokens are redacted).
 
 ## Sharing it
 
-The repo is private. To give it to a friend, run `scripts/make-zip.sh` and send them the zip; it contains
-everything needed, and they don't need git or a GitHub account.
+The repo is private. To give it to a friend, commit, run `scripts/make-zip.sh` (it writes
+`YuJa Offline.zip` to your Desktop) and send them the zip. They unzip it, then follow READ ME FIRST.txt.
+They don't need git, a GitHub account, Homebrew or an admin password.
 
 ## Fair use
 

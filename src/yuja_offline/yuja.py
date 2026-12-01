@@ -166,6 +166,8 @@ class YuJa:
     # ---- session ---------------------------------------------------------
     def signed_in(self) -> bool:
         r = self._request("GET", auth.SESSION_PROBE, headers=XHR)
+        if r.status_code >= 500:  # an outage, not an expired session
+            raise YujaError(f"YuJa isn't responding right now (HTTP {r.status_code}). Try again in a few minutes.")
         return r.status_code == 200 and auth.looks_signed_in(r.text)
 
     def ensure_signed_in(self) -> None:
@@ -246,8 +248,12 @@ class YuJa:
             raise YujaError("Tell me which course, e.g.  yuja get \"BIOH1\"")
         ranked = []
         for c in courses:  # code tokens match (BIOH != BIOH1) > words in the title; then most recent
-            ct = _code_tokens(c.code)
-            score = 3 if ct and ct[:len(qt)] == qt else 1 if q in _norm(f"{c.code} {c.name} {c.title}") else 0
+            ct, term = _code_tokens(c.code), _code_tokens(c.term)
+            k = next((k for k in range(len(qt), 0, -1) if ct[:k] == qt[:k]), 0)
+            if ct and k and all(t in term for t in qt[k:]):  # e.g. "BIOH1 2025 Winter": code + term words
+                score = 3
+            else:
+                score = 1 if q in _norm(f"{c.code} {c.name} {c.title}") else 0
             if score:
                 ranked.append((score, c.last_modified, c))
         if not ranked:
@@ -263,7 +269,10 @@ class YuJa:
                 out.append(Lecture(int(n["videoPID"]), int(n["videoListNodePID"]), n.get("title") or "", _folder, n))
             elif not n.get("classNode") and _depth < 4 and n.get("videoListNodePID"):
                 sub = f"{_folder}/{n.get('title')}" if _folder else (n.get("title") or "")
-                out += self.lectures(int(n["videoListNodePID"]), sub, _depth + 1)
+                try:
+                    out += self.lectures(int(n["videoListNodePID"]), sub, _depth + 1)
+                except YujaError:
+                    pass  # one sub-folder YuJa won't list must not hide the rest of the course
         # YuJa lists in "publish" order (instructors often publish in batches); video ids are
         # assigned when a recording is made, so they give the true chronological order.
         return sorted(out, key=lambda lec: lec.video_pid) if _depth == 0 else out
@@ -284,7 +293,8 @@ class YuJa:
             raise YujaError(f"YuJa won't open video {video_pid}: {reason or 'no details given'}.")
         v = j["video"]
         if not v.get("videoLink"):
-            raise NotAVideo(f"“{v.get('videoTitle') or video_pid}” is not a recording (document, link or quiz).")
+            raise NotAVideo(f"“{v.get('videoTitle') or video_pid}” has no recording (a document, link or quiz, "
+                            "or still processing).")
         return Video(video_pid, node_pid, auth_code, (v.get("videoTitle") or v.get("description") or str(video_pid)),
                      v.get("postedUTC") or "", int(v.get("duration") or 0), v["videoLink"],
                      j.get("contentToken") or "", v.get("captionFileLink") or None)

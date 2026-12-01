@@ -118,45 +118,55 @@ def get(
     redo: Annotated[bool, typer.Option(help="Download/transcribe again even if already done")] = False,
 ) -> None:
     """Download lectures (every camera/screen angle + audio in one file) and transcribe them."""
-    if transcript is None:
-        transcript = asr.default_engine() is not None
-        if not transcript:
-            ui.info(f"[dim]{escape(asr.unavailable_reason())}[/]")
-    elif transcript and asr.default_engine() is None:
-        raise YujaOfflineError(asr.unavailable_reason())
+    transcript = _want_transcript(transcript)
     yj = _client()
-    library = (out or default_library()).expanduser()
-    opt = pipeline.Options(library=library, video=not audio_only, all_angles=not main_angle, transcribe=transcript,
-                           context=context, redo=redo)
+    opt = pipeline.Options(library=(out or default_library()).expanduser(), video=not audio_only,
+                           all_angles=not main_angle, transcribe=transcript, context=context, redo=redo)
     plan: list[pipeline.Target] = []
     for t in targets:
         try:
-            plan += _resolve(yj, t, pick, last, since, library)
+            plan += _resolve(yj, t, pick, last, since, opt)
         except YujaError as e:
             ui.warn(f"{escape(t)}: {escape(str(e))}")
+    _run_plan(yj, plan, opt)
+
+
+def _run_plan(yj: YuJa, plan: list[pipeline.Target], opt: pipeline.Options) -> None:
     with exclusive_run():
-        interactive.summary(pipeline.run(yj, plan, opt))
+        report = pipeline.run(yj, plan, opt)
+    interactive.summary(report)
+    if report.failed:
+        raise typer.Exit(1)
 
 
-def _resolve(yj: YuJa, target: str, pick: str, last: int | None, since: str | None, library: Path
+def _resolve(yj: YuJa, target: str, pick: str, last: int | None, since: str | None, opt: pipeline.Options
              ) -> list[pipeline.Target]:
     t = target.strip()
-    if t.isdigit() and len(t) >= 6:
-        raise YujaError("YuJa needs the full link for a single video: open it in YuJa and copy the address bar.")
     if "v=" in t or "/V/" in t:
         v, node, a = parse_video_url(t)
         return [pipeline.Target(v, node, a, None, t)]
-    c = yj.find_course(t)
+    if t.isdigit() and len(t) >= 6 and not any(str(c.node_pid) == t for c in yj.courses()):
+        raise YujaError("YuJa needs the full link for a single video: open it in YuJa and copy the address bar.")
+    return course_targets(yj, yj.find_course(t), pick, last, since, opt)
+
+
+def course_targets(yj: YuJa, c, pick: str, last: int | None, since: str | None, opt: pipeline.Options
+                   ) -> list[pipeline.Target]:
     lecs = yj.lectures(c.node_pid)
     if since:
         def day(lec) -> str:
             m = re.search(r"\b(20\d\d-\d\d-\d\d)\b", lec.title)
-            return m[1] if m else yj.video(lec.video_pid, lec.node_pid).date  # look it up only when needed
+            if m:
+                return m[1]
+            try:  # look the date up only when the title has none
+                return yj.video(lec.video_pid, lec.node_pid).date or since
+            except YujaError:
+                return since  # can't tell: keep it rather than silently dropping it
         lecs = [lec for lec in lecs if day(lec) >= since]
     if last:
         lecs = lecs[-last:]
-    folder = pipeline.course_folder(library, c)
-    done = {i for i, lec in enumerate(lecs, 1) if folder.done(lec.video_pid, False, False)}
+    folder = pipeline.course_folder(opt.library, c)
+    done = {i for i, lec in enumerate(lecs, 1) if folder.done(lec.video_pid, opt.video, opt.transcribe)}
     try:
         chosen = [lecs[i - 1] for i in interactive.parse_selection(pick, len(lecs), done)]
     except ValueError:
@@ -197,6 +207,9 @@ def _transcribe_files(files: list[Path], context: str) -> None:
             ui.ok(f"wrote {escape(stem.name)}.srt / .vtt / .md / .words.json")
         except YujaOfflineError as e:
             ui.error(escape(str(e)))
+        except Exception as e:  # one file must never stop the rest
+            log.exception("transcribing %s failed", f)
+            ui.error(f"{escape(f.name)}: unexpected error ({type(e).__name__}); details are in the log")
 
 
 def _ours(stem: Path) -> bool:
@@ -220,14 +233,16 @@ def follow(course: Annotated[str, typer.Argument(help="Course code, e.g. 'BIOH1'
 def unfollow(course: Annotated[str, typer.Argument(help="Course code as shown by `yuja sync`")]) -> None:
     """Stop syncing a course."""
     cfg = load_config()
-    q = re.sub(r"[^a-z0-9]", "", course.lower())
     follows = cfg.get("follow", {})
-    gone = [k for k, v in follows.items() if q and (q in re.sub(r"[^a-z0-9]", "", v.lower()) or k == course)]
-    for k in gone:
-        ui.ok(f"Unfollowed {escape(follows.pop(k))}")
-    if not gone:
-        ui.warn(f"Not following anything matching “{escape(course)}”. Following: "
-                + (escape(", ".join(follows.values())) or "nothing"))
+    q = re.sub(r"[^a-z0-9]", "", course.lower())
+    exact = [k for k, v in follows.items() if k == course or re.sub(r"[^a-z0-9]", "", v.lower()) == q]
+    matches = exact or [k for k, v in follows.items() if q and q in re.sub(r"[^a-z0-9]", "", v.lower())]
+    if len(matches) != 1:
+        listing = escape(", ".join(follows.values())) or "nothing"
+        ui.warn(("Several courses match; be more specific. " if matches else f"Not following “{escape(course)}”. ")
+                + f"Following: {listing}")
+        return
+    ui.ok(f"Unfollowed {escape(follows.pop(matches[0]))}")
     save_config(cfg)
 
 
@@ -240,15 +255,31 @@ def sync(
     follows = load_config().get("follow", {})
     if not follows:
         raise YujaOfflineError("You're not following any course yet:  yuja follow \"BIOH1\"")
-    listed = {str(c.node_pid) for c in _client().courses()}
-    keep = [pid for pid in follows if pid in listed]
-    for pid in follows:
+    yj = _client()
+    listed = {str(c.node_pid): c for c in yj.courses()}
+    opt = pipeline.Options(library=default_library(), video=not audio_only, transcribe=_want_transcript(transcript))
+    plan: list[pipeline.Target] = []
+    for pid, label in follows.items():
         if pid not in listed:
-            ui.warn(f"{escape(follows[pid])} is no longer in your YuJa course list; skipping "
-                    f"(stop syncing it with: yuja unfollow \"{escape(follows[pid])}\")")
-    if keep:
-        get(keep, pick="new", out=None, audio_only=audio_only, main_angle=False, transcript=transcript, context="",
-            last=None, since=None, redo=False)
+            ui.warn(f"{escape(label)} is no longer in your YuJa course list; skipping "
+                    f"(stop syncing it with: yuja unfollow \"{escape(label)}\")")
+            continue
+        try:
+            plan += course_targets(yj, listed[pid], "new", None, None, opt)
+        except YujaError as e:
+            ui.warn(f"{escape(label)}: {escape(str(e))}")
+    _run_plan(yj, plan, opt)
+
+
+def _want_transcript(asked: bool | None) -> bool:
+    if asked is None:
+        if asr.default_engine() is None:
+            ui.info(f"[dim]{escape(asr.unavailable_reason())}[/]")
+            return False
+        return True
+    if asked and asr.default_engine() is None:
+        raise YujaOfflineError(asr.unavailable_reason())
+    return asked
 
 
 @app.command()
@@ -258,9 +289,19 @@ def doctor() -> None:
         (ui.ok if ok else ui.warn)(f"{what}: {detail}")
 
     try:
+        media.run(["-version"], "start")
         row(True, "ffmpeg", media.ffmpeg())
     except YujaOfflineError as e:
         row(False, "ffmpeg", str(e))
+    import subprocess
+
+    try:
+        cp = subprocess.run([sys.executable, "-m", "playwright", "--version"], capture_output=True, text=True,
+                            timeout=60, stdin=subprocess.DEVNULL)
+        row(cp.returncode == 0, "sign-in browser driver", cp.stdout.strip() if cp.returncode == 0 else
+            "can't start on this macOS; sign-in won't work (macOS 13.5 or newer recommended)")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        row(False, "sign-in browser driver", f"can't start ({type(e).__name__})")
     engine = asr.default_engine()
     row(engine is not None, "transcription", engine or asr.unavailable_reason())
     row(slides.available(), "slide reading", "Apple Vision" if slides.available() else "not available (macOS only)")
@@ -288,6 +329,7 @@ class _Redact(logging.Formatter):
 
 
 def _setup_logging() -> None:
+    logging.raiseExceptions = False  # a full disk or unwritable log must never print a traceback
     handler = logging.handlers.RotatingFileHandler(log_path(), maxBytes=2_000_000, backupCount=2, encoding="utf-8")
     handler.setFormatter(_Redact("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
@@ -303,7 +345,10 @@ def main() -> None:
     except OSError:
         pass
     try:
-        app(standalone_mode=False)
+        code = app(standalone_mode=False)
+        if code == 130:  # click turns Ctrl-C into an exit code in this mode
+            ui.info("\nStopped. Run the same command again to pick up where it left off.")
+        sys.exit(code if isinstance(code, int) else 0)
     except (typer.Exit, SystemExit) as e:
         code = getattr(e, "exit_code", getattr(e, "code", 0))
         sys.exit(code if isinstance(code, int) else 0)

@@ -34,7 +34,7 @@ def parse_selection(text: str, n: int, done: set[int] = frozenset()) -> list[int
             continue
         if m := re.fullmatch(r"(\d+)\s*-\s*(\d+)", part):
             a, b = sorted((int(m[1]), int(m[2])))
-            picked.update(range(a, b + 1))
+            picked.update(range(max(1, a), min(n, b) + 1))  # clamp first: "1-99999999" must stay cheap
         elif part.isdigit():
             picked.add(int(part))
         else:
@@ -84,14 +84,19 @@ def _pick_course(yj: YuJa) -> Course | None:
         t.add_row(str(i), escape(c.code or "—"), escape(c.term), escape(c.name))
     ui.console.print(t)
     while True:
-        ans = Prompt.ask("Pick a course number, type a course code to search, or paste a video link")
-        if ans.isdigit() and 1 <= int(ans) <= len(shown):
-            return shown[int(ans) - 1]
-        if "://" in ans:
+        ans = Prompt.ask("Pick a course number, type a course code to search, or paste a video link").strip()
+        if ans.isdigit() and len(ans) <= 3:
+            if 1 <= int(ans) <= len(shown):
+                return shown[int(ans) - 1]
+            ui.warn(f"Pick a number from 1 to {len(shown)}.")
+            continue
+        if "://" in ans or "v=" in ans:
             _get_link(yj, ans)
             return None
         try:
-            return yj.find_course(ans)
+            course = yj.find_course(ans)
+            ui.info(f"→ {escape(course.code or course.title)} {escape(course.term)}: {escape(course.name)}")
+            return course
         except YujaError as e:
             ui.warn(escape(str(e)))
 
@@ -117,7 +122,8 @@ def _options() -> pipeline.Options:
         ui.info(f"  {k}) {v}")
     pick = Prompt.ask("What would you like", choices=list(choices), default="1")
     if pick != "1":
-        ui.info("[dim]Transcripts take about 10 minutes per lecture; the first one also downloads ~5 GB of models.[/]")
+        ui.info("[dim]Transcripts take about 10 minutes per lecture; the first one also downloads the speech "
+                "models once (about 4-8 GB, depending on your Mac's memory).[/]")
     return pipeline.Options(library=default_library(), video=pick != "3", transcribe=pick != "1")
 
 
@@ -154,29 +160,36 @@ def main() -> None:
     while True:
         course = _pick_course(yj)
         if course:
-            lectures = yj.lectures(course.node_pid)
-            if not lectures:
-                ui.warn("No recordings in this course yet.")
-            else:
-                folder = pipeline.course_folder(default_library(), course)
-                done = {i for i, lec in enumerate(lectures, 1) if folder.done(lec.video_pid, False, False)}
-                t = Table("#", "Lecture", "", box=None)
-                for i, lec in enumerate(lectures, 1):
-                    t.add_row(str(i), escape((lec.folder + " / " if lec.folder else "") + lec.title),
-                              "✓" if i in done else "")
-                ui.console.print(t)
-                while True:
-                    ans = Prompt.ask("Which lectures? [dim]new / all / last 3 / 1,4,6-9[/]", default="new")
-                    try:
-                        picked = parse_selection(ans, len(lectures), done)
-                        break
-                    except ValueError:
-                        ui.warn("Type e.g. new, all, last 3, or 1,4,6-9")
-                if picked:
-                    opt = _options()
-                    _run(yj, [pipeline.Target(lectures[i - 1].video_pid, lectures[i - 1].node_pid, None, course,
-                                              lectures[i - 1].title) for i in picked], opt)
-                else:
-                    ui.info("Nothing new to download.")
+            _download_course(yj, course)
         if not Confirm.ask("Download something else?", default=False):
             return
+
+
+def _download_course(yj: YuJa, course: Course) -> None:
+    try:
+        lectures = yj.lectures(course.node_pid)
+    except YujaError as e:
+        ui.warn(escape(str(e)))
+        return
+    if not lectures:
+        ui.warn("No recordings in this course yet.")
+        return
+    opt = _options()  # first: "new" depends on whether transcripts are wanted
+    folder = pipeline.course_folder(opt.library, course)
+    done = {i for i, lec in enumerate(lectures, 1) if folder.done(lec.video_pid, opt.video, opt.transcribe)}
+    t = Table("#", "Lecture", "", box=None)
+    for i, lec in enumerate(lectures, 1):
+        t.add_row(str(i), escape((lec.folder + " / " if lec.folder else "") + lec.title), "✓" if i in done else "")
+    ui.console.print(t)
+    while True:
+        ans = Prompt.ask("Which lectures? [dim]new / all / last 3 / 1,4,6-9[/]", default="new")
+        try:
+            picked = parse_selection(ans, len(lectures), done)
+            break
+        except ValueError:
+            ui.warn("Type e.g. new, all, last 3, or 1,4,6-9")
+    if not picked:
+        ui.info("Nothing new to download.")
+        return
+    _run(yj, [pipeline.Target(lectures[i - 1].video_pid, lectures[i - 1].node_pid, None, course,
+                              lectures[i - 1].title) for i in picked], opt)

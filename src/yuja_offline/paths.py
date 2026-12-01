@@ -27,6 +27,8 @@ def data_dir() -> Path:
 
 
 def log_path() -> Path:
+    if os.environ.get("YUJA_OFFLINE_HOME"):
+        return data_dir() / f"{APP}.log"
     if sys.platform == "darwin":
         d = Path.home() / "Library" / "Logs"
         d.mkdir(parents=True, exist_ok=True)

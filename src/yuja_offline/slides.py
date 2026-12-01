@@ -156,10 +156,10 @@ def text_amount(video: Path, stream: int = 0, samples: int = 5) -> int:
     return total
 
 
-def extract(video: Path, stream: int = 0, every: float = SAMPLE_EVERY) -> list[Slide]:
+def extract(video: Path, stream: int = 0, every: float = SAMPLE_EVERY, work: Path | None = None) -> list[Slide]:
     if not available():
         return []
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory(dir=work) as td:
         shots = media.frames(video, Path(td), every, stream)
         pages = [_printed(ocr(path)) for _, path in shots]  # Vision already uses the Neural Engine
     every_line = [line.text for page in pages for line in page]
@@ -239,25 +239,30 @@ def context_terms(slides: list[Slide], limit_chars: int = 700) -> str:
 
 
 # ---------------------------------------------------------------- isolated entry points
-def _best_track(video: Path) -> list[Slide]:
+def _best_track(video: Path, work: Path) -> list[Slide]:
     n = media.probe(video).video
     if not n:
         return []
-    return extract(video, 0 if n == 1 else max(range(n), key=lambda i: text_amount(video, i)))
+    return extract(video, 0 if n == 1 else max(range(n), key=lambda i: text_amount(video, i)), work=work)
 
 
 def _child(args: list[str], timeout: float):
-    """Run this module in a child process (so a stalled Vision call can be killed); None on any failure."""
-    try:
-        cp = subprocess.run([sys.executable, "-m", "yuja_offline.slides", *args], capture_output=True, text=True,
-                            timeout=timeout, stdin=subprocess.DEVNULL)
-        if cp.returncode == 0:
-            return json.loads(cp.stdout)
-        log.warning("slide reading failed: %s", cp.stderr[-500:])
-    except subprocess.TimeoutExpired:
-        log.warning("slide reading timed out after %.0f s; continuing without slides", timeout)
-    except (OSError, ValueError) as e:
-        log.warning("slide reading failed: %s", e)
+    """Run this module in a child process (so a stalled Vision call can be killed); None on any failure.
+
+    The child runs isolated (-I) from a private folder, so files named like Python modules in the
+    user's current folder can't interfere, and that folder (frames included) is always removed.
+    """
+    with tempfile.TemporaryDirectory() as work:
+        try:
+            cp = subprocess.run([sys.executable, "-I", "-m", "yuja_offline.slides", work, *args], capture_output=True,
+                                text=True, timeout=timeout, stdin=subprocess.DEVNULL, cwd=work)
+            if cp.returncode == 0:
+                return json.loads(cp.stdout.strip().splitlines()[-1])  # last line: library chatter can't break it
+            log.warning("slide reading failed: %s", cp.stderr[-500:])
+        except subprocess.TimeoutExpired:
+            log.warning("slide reading timed out after %.0f s; continuing without slides", timeout)
+        except (OSError, ValueError, IndexError) as e:
+            log.warning("slide reading failed: %s", e)
     return None
 
 
@@ -265,7 +270,7 @@ def read(video: Path, timeout: float = OCR_TIMEOUT) -> list[Slide]:
     """Slides of the angle showing the most text. Never raises, never hangs: [] if anything goes wrong."""
     if not available():
         return []
-    data = _child(["read", str(video)], timeout)
+    data = _child(["read", str(video.resolve())], timeout)
     try:
         return [Slide(**d) for d in data] if isinstance(data, list) else []
     except TypeError:
@@ -274,11 +279,11 @@ def read(video: Path, timeout: float = OCR_TIMEOUT) -> list[Slide]:
 
 def amounts(videos: list[Path], timeout: float = 120) -> list[int]:
     """Printed-text amount per file (to put the slides angle first). Zeros if anything goes wrong."""
-    data = _child(["amounts", *map(str, videos)], timeout) if available() else None
+    data = _child(["amounts", *(str(v.resolve()) for v in videos)], timeout) if available() else None
     return data if isinstance(data, list) and len(data) == len(videos) else [0] * len(videos)
 
 
-if __name__ == "__main__":  # python -m yuja_offline.slides read <video> | amounts <video>...
-    cmd, files = sys.argv[1], [Path(a) for a in sys.argv[2:]]
-    out = [asdict(x) for x in _best_track(files[0])] if cmd == "read" else [text_amount(f) for f in files]
+if __name__ == "__main__":  # python -I -m yuja_offline.slides <workdir> read <video> | amounts <video>...
+    work, cmd, files = Path(sys.argv[1]), sys.argv[2], [Path(a) for a in sys.argv[3:]]
+    out = [asdict(x) for x in _best_track(files[0], work)] if cmd == "read" else [text_amount(f) for f in files]
     print(json.dumps(out))

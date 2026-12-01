@@ -48,6 +48,10 @@ def tidy(words: list[Word]) -> list[Word]:
     """
     out = [Word(w.start, max(w.start, w.end), w.text.strip()) for w in words if w.text and w.text.strip()]
     out.sort(key=lambda w: (w.start, w.end))
+    for i in range(1, len(out)):  # strictly increasing starts (aligners sometimes give runs of equal times)
+        if out[i].start <= out[i - 1].start:
+            out[i].start = out[i - 1].start + 0.01
+            out[i].end = max(out[i].end, out[i].start)
     for i, w in enumerate(out):
         nxt = out[i + 1].start if i + 1 < len(out) else None
         if nxt is not None and w.end > nxt:
@@ -127,8 +131,7 @@ def words_to_cues(words: list[Word]) -> list[Cue]:
     # Never overlap the next cue; keep short cues up for at least MIN_CUE_SECONDS when there is room.
     for i, c in enumerate(merged):
         nxt = merged[i + 1].start if i + 1 < len(merged) else c.end + MIN_CUE_SECONDS
-        c.end = min(max(c.end, c.start + MIN_CUE_SECONDS), nxt)
-        c.end = max(c.end, c.start + 0.1)
+        c.end = min(max(c.end, c.start + MIN_CUE_SECONDS), nxt)  # nxt > c.start: tidy() makes starts increase
     return merged
 
 

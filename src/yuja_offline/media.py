@@ -19,25 +19,30 @@ from .errors import MediaError
 
 @functools.cache
 def ffmpeg() -> str:
-    if path := shutil.which("ffmpeg"):
-        return path
+    """The bundled, known-good ffmpeg; one on PATH only as a fallback (it may be old or broken)."""
     try:
         import imageio_ffmpeg
 
         return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as e:  # pragma: no cover - only without both
-        raise MediaError("ffmpeg is missing. Reinstall yuja-offline (it bundles ffmpeg).") from e
+    except Exception:
+        if path := shutil.which("ffmpeg"):
+            return path
+        raise MediaError("ffmpeg is missing. Run the installer again (it bundles ffmpeg).") from None
 
 
-def run(args: list[str], what: str) -> subprocess.CompletedProcess:
-    """Run ffmpeg; on failure raise MediaError with ffmpeg's own last words."""
+def run(args: list[str], what: str, partial: Path | None = None) -> subprocess.CompletedProcess:
+    """Run ffmpeg; on failure delete ``partial`` and raise MediaError with ffmpeg's own last words."""
     try:
         cp = subprocess.run([ffmpeg(), "-nostdin", "-hide_banner", *args], capture_output=True, text=True,
                             errors="replace", stdin=subprocess.DEVNULL)
     except OSError as e:
         raise MediaError(f"Couldn't start ffmpeg to {what}: {e}") from e
     if cp.returncode != 0:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
         tail = " | ".join(cp.stderr.strip().splitlines()[-3:])
+        if "No space left" in cp.stderr:
+            raise MediaError(f"The disk is full, so ffmpeg couldn't {what}. Free some space and run again.")
         raise MediaError(f"ffmpeg failed to {what}: {tail}")
     return cp
 
@@ -110,7 +115,7 @@ def mux(inputs: list[Input], out: Path, audio_from: int | None = None, video: bo
         raise MediaError("The downloaded streams contain neither audio nor video.")
     tmp = out.with_name(out.stem + ".partial" + out.suffix)
     run(args + maps + ["-c:v", "copy", "-c:a", "copy"] + meta + ["-movflags", "+faststart", str(tmp)],
-        f"save {out.name}")
+        f"save {out.name}", partial=tmp)
     tmp.replace(out)
     return out
 
@@ -126,7 +131,7 @@ def embed_subtitles(media_file: Path, srt: Path) -> None:
     tmp = media_file.with_name(media_file.stem + ".partial" + media_file.suffix)
     run(["-y", "-i", str(media_file), "-i", str(srt), "-map", "0:v?", "-map", "0:a?", "-map", "1:0", "-c", "copy",
          "-c:s", "mov_text", *names, "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Transcript",
-         "-movflags", "+faststart", str(tmp)], f"add subtitles to {media_file.name}")
+         "-movflags", "+faststart", str(tmp)], f"add subtitles to {media_file.name}", partial=tmp)
     tmp.replace(media_file)
 
 
@@ -141,7 +146,7 @@ def to_asr_wav(src: Path, dest: Path) -> Path:
     tmp = dest.with_name(dest.stem + ".partial.wav")
     run(["-y", "-i", str(src), "-map", "0:a:0", "-af",
          "aresample=async=1:first_pts=0,highpass=f=60,dynaudnorm=f=250:g=15", "-ac", "1", "-ar", "16000",
-         "-c:a", "pcm_s16le", str(tmp)], f"prepare audio from {src.name}")
+         "-c:a", "pcm_s16le", str(tmp)], f"prepare audio from {src.name}", partial=tmp)
     tmp.replace(dest)
     return dest
 
@@ -174,19 +179,27 @@ def is_silent(src: Path, duration: float) -> bool:
     return duration - quiet < min(30.0, 0.25 * duration)  # under ~30 s of sound in the whole recording
 
 
-def frames(video: Path, out_dir: Path, every: float, stream: int = 0) -> list[tuple[float, Path]]:
-    """One frame per ``every`` seconds from video track ``stream``.
+_PTS = re.compile(r"pts_time:\s*([\d.]+)")
 
-    Decodes keyframes only, which is fast for lecture captures (a keyframe every ~2 s);
-    files with sparse keyframes get a full decode so no slide is missed.
+
+def frames(video: Path, out_dir: Path, every: float, stream: int = 0) -> list[tuple[float, Path]]:
+    """Frames at least ``every`` seconds apart from video track ``stream``, with their real timestamps.
+
+    Decodes keyframes only, which is fast for lecture captures (a keyframe every ~2 s); a file
+    with sparse keyframes gets a full decode so no slide is missed.
     """
     def grab(fast: bool) -> list[tuple[float, Path]]:
         for old in out_dir.glob("*.jpg"):
             old.unlink()
-        run((["-skip_frame", "nokey"] if fast else []) + [
-            "-i", str(video), "-map", f"0:v:{stream}", "-vf", f"fps=1/{every:g},scale=1600:-2",
-            "-fps_mode", "cfr", "-q:v", "3", str(out_dir / "%06d.jpg")], f"read frames from {video.name}")
-        return [((int(p.stem) - 1) * every, p) for p in sorted(out_dir.glob("*.jpg"))]
+        cp = run((["-skip_frame", "nokey"] if fast else []) + [
+            "-i", str(video), "-map", f"0:v:{stream}",
+            "-vf", f"select=isnan(prev_selected_t)+gte(t-prev_selected_t\\,{0.9 * every:g}),showinfo,scale=1600:-2",
+            "-fps_mode", "vfr", "-q:v", "3", str(out_dir / "%06d.jpg")], f"read frames from {video.name}")
+        shots = sorted(out_dir.glob("*.jpg"))
+        times = [float(t) for t in _PTS.findall(cp.stderr)]
+        if len(times) != len(shots):
+            times = [k * every for k in range(len(shots))]
+        return list(zip(times, shots))
 
     try:
         shots = grab(fast=True)

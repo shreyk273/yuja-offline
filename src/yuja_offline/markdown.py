@@ -10,7 +10,9 @@ from __future__ import annotations
 from .captions import CLAUSE_END, SENTENCE_END, Word, tidy
 
 FILLERS = {"um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"}
-KEEP_DOUBLED = {"that", "had", "is", "very", "really", "many", "much", "so", "no", "yes"}  # grammar, emphasis
+# Single-word stutters worth collapsing: function words. "log log n" or "very very" stay as spoken.
+STUTTER = {"i", "the", "a", "an", "and", "to", "of", "we", "you", "it", "is", "in", "on", "so", "this", "but", "or",
+           "if", "what", "there", "they", "he", "she", "my", "your", "be", "can", "will", "for", "with", "at"}
 PAUSE_BREAK = 8.0  # a pause this long always starts a new paragraph
 SHOW_BREAK = 60.0  # and one this long is marked, so an AI can tell when the class paused
 MIN_SLIDE_SECONDS = 20.0  # shorter = flipping past a slide; not worth a heading
@@ -33,12 +35,13 @@ def clean_for_reading(words: list[Word]) -> list[Word]:
     out: list[Word] = []
     for w in tidy(words):
         n = _norm(w.text)
-        if n in FILLERS:
+        prev_num = bool(out) and any(ch.isdigit() for ch in out[-1].text)
+        if n in FILLERS and not w.text.isupper() and not prev_num:  # keep "ER" and "5 mm"
             end = w.text[-1:]
             if end in ".?!" and out and not out[-1].text.endswith(SENTENCE_END + CLAUSE_END):
                 out[-1] = Word(out[-1].start, out[-1].end, out[-1].text + end)
             continue
-        if (out and n and n.isalpha() and n not in KEEP_DOUBLED and n == _norm(out[-1].text)
+        if (out and n in STUTTER and n == _norm(out[-1].text)
                 and not out[-1].text.endswith(SENTENCE_END)):  # "like m. M is" is two sentences, not a stutter
             prev = out[-1]
             out[-1] = Word(prev.start, w.end, _cap(w.text) if prev.text[:1].isupper() else w.text)
@@ -46,7 +49,8 @@ def clean_for_reading(words: list[Word]) -> list[Word]:
         if not out or out[-1].text.endswith(SENTENCE_END):
             w = Word(w.start, w.end, _cap(w.text))
         out.append(w)
-    # Two- and three-word stutters: "we can, we can, we can do" -> "we can do".
+    # Two- and three-word stutters said three or more times: "we can, we can, we can do" -> "we can do".
+    # (Twice can be meaningful: "f of f of x".)
     for n in (3, 2):
         i, res = 0, []
         while i < len(out):
@@ -55,7 +59,7 @@ def clean_for_reading(words: list[Word]) -> list[Word]:
             while (len(gram) == n and all(gram) and [_norm(x.text) for x in out[j:j + n]] == gram
                    and not any(x.text.endswith(SENTENCE_END) for x in out[j - n:j])):
                 j += n
-            if j > i + n:
+            if j >= i + 3 * n:
                 kept = out[j - n:j]  # keep the last copy (it carries the right punctuation)
                 if out[i].text[:1].isupper():
                     kept = [Word(kept[0].start, kept[0].end, _cap(kept[0].text)), *kept[1:]]

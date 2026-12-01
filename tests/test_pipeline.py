@@ -30,11 +30,11 @@ def test_dead_mic_falls_back_to_camera_audio(tmp_path):
                "sine=frequency=300:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest")
     files = [(S(0, True), mic), (S(1, False), cam)]
     infos = {p: media.probe(p) for _, p in files}
-    assert pipeline._pick_audio(files, infos, 4.0) == (1, "ok")
-    assert pipeline._pick_audio(files[:1], {mic: infos[mic]}, 4.0) == (0, "silent")
+    assert pipeline._pick_audio(files, infos) == (1, "ok")
+    assert pipeline._pick_audio(files[:1], {mic: infos[mic]}) == (0, "silent")
     assert pipeline._pick_audio([(S(2, False), make("v.mp4", "-f", "lavfi", "-i", "testsrc=duration=2", "-c:v",
                                                     "libx264", "-pix_fmt", "yuv420p"))],
-                                {tmp_path / "v.mp4": media.Info(2, 1, 0)}, 2.0) == (None, "none")
+                                {tmp_path / "v.mp4": media.Info(2, 1, 0)}) == (None, "none")
 
 
 def test_transcribe_job_end_to_end_with_fake_engine(tmp_path, monkeypatch):
@@ -98,6 +98,9 @@ def test_signed_out_mid_batch_still_transcribes_what_was_downloaded(tmp_path, mo
         def ensure_signed_in(self):
             raise NotSignedIn()
 
+        def signed_in(self):
+            return False
+
     fetched, transcribed = [], []
 
     def fake_fetch(yj, t, opt):
@@ -113,3 +116,31 @@ def test_signed_out_mid_batch_still_transcribes_what_was_downloaded(tmp_path, mo
     with pytest.raises(NotSignedIn):
         pipeline.run(FakeYuJa(), [pipeline.Target(i) for i in (1, 2, 3)], pipeline.Options(library=tmp_path))
     assert fetched == [1] and transcribed == [1]  # stopped at 2, never tried 3, still transcribed 1
+
+
+def test_one_refused_video_does_not_stop_the_batch(tmp_path, monkeypatch):
+    from yuja_offline.errors import NotSignedIn
+    from yuja_offline.library import CourseFolder
+
+    class FakeYuJa:  # the session is fine; YuJa just refuses video 2
+        def keep_alive(self):
+            return lambda: None
+
+        def ensure_signed_in(self):
+            pass
+
+        def signed_in(self):
+            return True
+
+    fetched = []
+
+    def fake_fetch(yj, t, opt):
+        if t.video_pid == 2:
+            raise NotSignedIn()
+        fetched.append(t.video_pid)
+        return pipeline.Job(t, CourseFolder(tmp_path / "x"), f"L{t.video_pid}", tmp_path / "f.mp4", "L", "", "ok")
+
+    monkeypatch.setattr(pipeline, "fetch", fake_fetch)
+    monkeypatch.setattr(pipeline, "_transcribe_all", lambda jobs, opt, report: None)
+    report = pipeline.run(FakeYuJa(), [pipeline.Target(i) for i in (1, 2, 3)], pipeline.Options(library=tmp_path))
+    assert fetched == [1, 3] and [f[0] for f in report.failed] == ["2"]

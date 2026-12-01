@@ -37,7 +37,7 @@ class _Stopped(Exception):
 
 def _client() -> httpx.Client:
     return httpx.Client(headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}, follow_redirects=True,
-                        timeout=httpx.Timeout(60, connect=20))
+                        timeout=httpx.Timeout(30, connect=15))  # a stalled connection is noticed within 30 s
 
 
 def _check(r: httpx.Response) -> None:
@@ -52,16 +52,24 @@ def _check(r: httpx.Response) -> None:
 
 
 def _retrying(fn, stop: threading.Event | None = None):
-    """Run ``fn`` with backoff on network errors and 408/429/5xx; other errors pass straight through."""
+    """Run ``fn`` with backoff on network errors and 408/429/5xx; other errors pass straight through.
+
+    With a ``stop`` event (Ctrl-C or another connection failing) the wait ends at once.
+    """
     for delay in (*BACKOFF, None):
+        if stop is not None and stop.is_set():
+            raise _Stopped()
         try:
             return fn()
         except (httpx.TransportError, httpx.HTTPStatusError):
             if delay is None:
                 raise
-            time.sleep(delay + random.random())
-            if stop is not None and stop.is_set():
-                raise _Stopped() from None
+            pause = delay + random.random()
+            if stop is not None:
+                if stop.wait(pause):
+                    raise _Stopped() from None
+            else:
+                time.sleep(pause)
     raise AssertionError("unreachable")
 
 
@@ -94,8 +102,9 @@ def download(url: str, dest: Path, *, on_progress: Progress | None = None) -> Pa
     try:
         with _client() as client:
             total, ranged = _probe(client, url)
-            if total:
-                _check_space(dest.parent, total)
+            if total:  # a resumed file already holds part of the data
+                have = part.stat().st_blocks * 512 if part.exists() and part.stat().st_size == total else 0
+                _check_space(dest.parent, max(0, total - have))
             if total and ranged:
                 _ranged(client, url, part, state_path, total, on_progress)
             else:
@@ -198,25 +207,37 @@ def _ranged(client: httpx.Client, url: str, part: Path, state_path: Path, total:
         save()
 
 
+def _best_variant(client: httpx.Client, url: str) -> str:
+    """The highest-BANDWIDTH variant of an HLS master playlist (or the playlist itself)."""
+    def get() -> httpx.Response:
+        r = client.get(url)
+        _check(r)
+        return r
+
+    r = _retrying(get)
+    lines, best = r.text.splitlines(), (-1, url)
+    for k, line in enumerate(lines):
+        if line.startswith("#EXT-X-STREAM-INF") and k + 1 < len(lines):
+            bw = int(line.split("BANDWIDTH=")[1].split(",")[0]) if "BANDWIDTH=" in line else 0
+            if bw > best[0]:
+                best = (bw, urljoin(str(r.url), lines[k + 1].strip()))
+    return best[1]
+
+
 def download_hls(url: str, dest: Path, expected_seconds: float) -> Path:
     """Fallback for HLS-only media: the best-quality variant, remuxed by ffmpeg (no re-encode)."""
     if dest.exists():
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with _client() as client:
-        r = _retrying(lambda: client.get(url))
-        _check(r)
-        lines, best = r.text.splitlines(), (-1, url)
-        for k, line in enumerate(lines):  # master playlist: pick the highest BANDWIDTH variant
-            if line.startswith("#EXT-X-STREAM-INF") and k + 1 < len(lines):
-                bw = int(line.split("BANDWIDTH=")[1].split(",")[0]) if "BANDWIDTH=" in line else 0
-                if bw > best[0]:
-                    best = (bw, urljoin(str(r.url), lines[k + 1].strip()))
+    try:
+        with _client() as client:
+            variant = _best_variant(client, url)
+    except (httpx.TransportError, httpx.HTTPStatusError) as e:
+        raise YujaOfflineError(f"Download interrupted ({type(e).__name__}). Run the same command again.") from e
     tmp = dest.with_name(dest.stem + ".partial" + dest.suffix)
     media.run(["-y", "-user_agent", USER_AGENT, "-protocol_whitelist", "https,tls,tcp,crypto,file,data",
-               "-i", best[1], "-map", "0:v?", "-map", "0:a?", "-c", "copy", str(tmp)], f"download {dest.name}")
-    got = media.probe(tmp).duration
-    if expected_seconds and got < 0.98 * expected_seconds:  # ffmpeg skips failed segments silently
+               "-i", variant, "-map", "0:v?", "-map", "0:a?", "-c", "copy", str(tmp)], f"download {dest.name}")
+    if expected_seconds and media.probe(tmp).duration < 0.98 * expected_seconds:  # ffmpeg skips failed segments
         tmp.unlink(missing_ok=True)
         raise YujaOfflineError("Parts of the stream failed to download. Run the same command again.")
     tmp.replace(dest)

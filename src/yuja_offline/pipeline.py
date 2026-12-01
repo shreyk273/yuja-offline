@@ -23,7 +23,7 @@ from . import __version__, asr_guard, captions, markdown, media, ui
 from . import slides as slides_mod
 from . import transcribe as asr
 from .download import download, download_hls
-from .errors import LinkExpired, NotAVideo, NotSignedIn, YujaOfflineError
+from .errors import LinkExpired, MediaError, NotAVideo, NotSignedIn, YujaError, YujaOfflineError
 from .library import CourseFolder, safe_name, transcript_finished, write_text_atomic
 from .yuja import Course, Stream, Video, YuJa
 
@@ -59,6 +59,7 @@ class Job:
     title: str
     date: str
     audio: str  # "ok" | "silent" | "none"
+    downloaded: bool = True  # False: reused a file saved by an earlier run
 
 
 @dataclass
@@ -87,16 +88,13 @@ def _choose(streams: list[Stream], opt: Options) -> list[Stream]:
     return audio[:1] + angles
 
 
-def _download_streams(yj: YuJa, v: Video, opt: Options, work: Path) -> list[tuple[Stream, Path]]:
-    wanted = _choose(yj.streams(v), opt)
-    if not wanted:
-        raise YujaOfflineError(f"YuJa offers nothing downloadable for “{v.title}”.")
+def _download_streams(yj: YuJa, v: Video, wanted: list[Stream], work: Path) -> list[tuple[Stream, Path]]:
     for attempt in range(2):
         try:
             out = []
-            for i, s in enumerate(wanted):
+            for s in wanted:
                 dest = work / f"{s.index:02d}-{'audio' if s.audio_only else 'video'}.mp4"
-                label = "audio" if s.audio_only else f"video {sum(not x.audio_only for x in wanted[:i + 1])}"
+                label = "audio" if s.audio_only else f"video {s.index}"
                 if s.is_hls:
                     with ui.status(f"downloading {label}…"):
                         download_hls(s.url, dest, float(v.duration))
@@ -123,56 +121,78 @@ def _order_angles(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info
     return audio + video
 
 
-def _pick_audio(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info], duration: float
-                ) -> tuple[int | None, str]:
+def _pick_audio(files: list[tuple[Stream, Path]], infos: dict[Path, media.Info]) -> tuple[int | None, str]:
     """Input index whose audio to keep: the lecture mic, or a camera's own mic if the lecture mic is dead."""
     candidates = [i for i, (s, p) in enumerate(files) if s.audio_only and infos[p].audio]
     candidates += [i for i, (s, p) in enumerate(files) if not s.audio_only and infos[p].audio]
     if not candidates:
         return None, "none"
     for i in candidates:
-        if not media.is_silent(files[i][1], duration):
+        if not media.is_silent(files[i][1], infos[files[i][1]].duration):
             return i, "ok"
     return candidates[0], "silent"
+
+
+def _reuse(t: Target, folder: CourseFolder, e: dict, old: Path) -> Job:
+    return Job(t, folder, e.get("stem") or old.stem, old, e.get("title") or old.stem,
+               e.get("date") or str(e.get("posted", ""))[:10],
+               e.get("audio") or ("silent" if e.get("silent") else "ok"), downloaded=False)
 
 
 def fetch(yj: YuJa, t: Target, opt: Options) -> Job:
     folder = course_folder(opt.library, t.course)
     e = folder.entry(t.video_pid)
     old = folder.path / e["media"] if e.get("media") else None
-    if old and old.exists() and not opt.redo and (e.get("has_video", old.suffix == ".mp4") or not opt.video):
-        return Job(t, folder, e["stem"] if e.get("stem") else old.stem, old, e.get("title") or old.stem,
-                   e.get("date") or str(e.get("posted", ""))[:10], e.get("audio") or ("silent" if e.get("silent")
-                                                                                       else "ok"))
+    if old and old.exists() and not opt.redo and folder.done(t.video_pid, opt.video, False) and not (
+            opt.all_angles and opt.video and e.get("all_angles") is False):
+        return _reuse(t, folder, e, old)  # already downloaded; at most the transcript is missing
 
     v = yj.video(t.video_pid, t.node_pid, t.auth_code)
     name = folder.name(v.video_pid, v.title, v.date)
     work = folder.work_dir(v.video_pid)
+    if opt.redo:
+        shutil.rmtree(work, ignore_errors=True)  # start clean: earlier raw files may be damaged
     ui.info(f"[bold]{escape(v.title)}[/]  ({max(1, v.duration // 60)} min)")
-    files = _download_streams(yj, v, opt, work)
+    streams = yj.streams(v)
+    wanted = _choose(streams, opt)
+    if not wanted:
+        raise YujaOfflineError(f"YuJa offers nothing downloadable for “{v.title}”.")
+    try:
+        files = _download_streams(yj, v, wanted, work)
+        infos = {p: media.probe(p) for _, p in files}
+        audio_from, audio = _pick_audio(files, infos)
+        spare = [s for s in streams if s.has_audio and not s.audio_only and s not in wanted]
+        if audio == "silent" and spare:  # the lecture mic is dead, but a camera recorded sound
+            files += _download_streams(yj, v, spare[:1], work)
+            infos = {p: media.probe(p) for _, p in files}
+            audio_from, audio = _pick_audio(files, infos)
+        files = _order_angles(files, infos)
+        audio_from, audio = _pick_audio(files, infos)  # indices changed with the new order
+        has_video = opt.video and any(infos[p].video for _, p in files)
+        out = folder.file(name, ".mp4" if has_video else ".m4a")
+        need = sum(p.stat().st_size for _, p in files)
+        if shutil.disk_usage(folder.path).free < need + 200_000_000:
+            raise YujaOfflineError(f"Not enough free disk space to save “{v.title}” ({need / 1e9:.1f} GB needed).")
+        n_audio = sum(s.audio_only for s, _ in files)
+        with ui.status(f"saving {escape(out.name)}…"):
+            media.mux([media.Input(p, s.offset_ms, "Lecture audio" if s.audio_only else f"Angle {k}")
+                       for k, (s, p) in enumerate(files, start=1 - n_audio)], out, audio_from, video=has_video)
+    except MediaError:
+        shutil.rmtree(work, ignore_errors=True)  # a damaged download: fetch it fresh next time
+        raise
     if srt := yj.captions(v):
         write_text_atomic(folder.file(name, ".yuja.srt"), srt)
-
-    infos = {p: media.probe(p) for _, p in files}
-    files = _order_angles(files, infos)
-    duration = float(v.duration) or max((i.duration for i in infos.values()), default=0.0)
-    audio_from, audio = _pick_audio(files, infos, duration)
-    has_video = opt.video and any(infos[p].video for _, p in files)
-    out = folder.file(name, ".mp4" if has_video else ".m4a")
-    need = sum(p.stat().st_size for _, p in files)
-    if shutil.disk_usage(folder.path).free < need + 200_000_000:
-        raise YujaOfflineError(f"Not enough free disk space to save “{v.title}” ({need / 1e9:.1f} GB needed).")
-    n_audio = sum(s.audio_only for s, _ in files)
-    with ui.status(f"saving {escape(out.name)}…"):
-        media.mux([media.Input(p, s.offset_ms, "Lecture audio" if s.audio_only else f"Angle {k}")
-                   for k, (s, p) in enumerate(files, start=1 - n_audio)], out, audio_from, video=has_video)
-        had_transcript = e.get("transcript") == "done" or e.get("transcribed")
-        if had_transcript and has_video and folder.file(name, ".srt").exists():
-            media.embed_subtitles(out, folder.file(name, ".srt"))  # keep an earlier transcript with the new video
-    if old and old.exists() and old != out:
-        old.unlink()  # e.g. the audio-only .m4a, now superseded by the video
+    same_layout = old is not None and old.suffix == out.suffix and not opt.redo
+    if old and old.exists() and old != out and old.suffix == ".m4a" and out.suffix == ".mp4":
+        old.unlink()  # the audio-only file, now superseded by the full video (never delete a video for audio)
+    # The merged file's timeline can differ from an earlier layout (offsets): only keep a transcript made on it.
+    keep_transcript = same_layout and e.get("transcript") == "done" and folder.file(name, ".srt").exists()
+    if keep_transcript and has_video:
+        media.embed_subtitles(out, folder.file(name, ".srt"))
     folder.update(v.video_pid, media=out.name, has_video=has_video, title=v.title, date=v.date,
-                  posted=v.posted_utc, audio=audio)
+                  posted=v.posted_utc, audio=audio, all_angles=opt.all_angles,
+                  video_offered=any(not s.audio_only for s in streams),
+                  transcript=e.get("transcript") if keep_transcript else None, transcribed=False)
     shutil.rmtree(work, ignore_errors=True)  # everything else works from the merged file
     ui.ok(f"saved {escape(str(out))}")
     if audio == "silent":
@@ -297,13 +317,13 @@ def run(yj: YuJa, targets: list[Target], opt: Options) -> Report:
 def _download_all(yj: YuJa, targets: list[Target], opt: Options, report: Report, jobs: list[Job],
                   seen: set[int]) -> NotSignedIn | None:
     """Phase 1: downloads (fast), so every video is watchable early. Returns the sign-out that stopped it, if any."""
-    signed_out: NotSignedIn | None = None
     for t in targets:
         if t.video_pid in seen:
             continue
         seen.add(t.video_pid)
         folder = course_folder(opt.library, t.course)
-        if not opt.redo and folder.done(t.video_pid, opt.video, opt.transcribe):
+        if not opt.redo and folder.done(t.video_pid, opt.video, opt.transcribe) and not (
+                opt.all_angles and opt.video and folder.entry(t.video_pid).get("all_angles") is False):
             report.skipped += 1
             continue
         label = t.label or str(t.video_pid)
@@ -311,22 +331,30 @@ def _download_all(yj: YuJa, targets: list[Target], opt: Options, report: Report,
             try:
                 job = fetch(yj, t, opt)
                 jobs.append(job)
-                report.saved.append(job.media_file.name)
+                if job.downloaded:
+                    report.saved.append(job.media_file.name)
                 if job.audio == "silent":
                     report.silent.append(job.media_file.name)
             except NotSignedIn as err:
                 if attempt == 0 and _renew(yj):
-                    continue  # signed in again silently: retry this lecture
-                signed_out = err
+                    continue  # signed in again: retry this lecture
+                if _session_ok(yj):  # the session is fine: YuJa refused just this one video
+                    _fail(report, label, YujaError("YuJa refused access to this recording."))
+                    break
+                return err
             except NotAVideo:
-                folder.update(t.video_pid, not_video=True, title=t.label)
-                report.skipped += 1
+                report.skipped += 1  # a document, link or quiz (or still processing): nothing to download
             except Exception as e:  # one lecture must never take the batch down
                 _fail(report, label, e)
             break
-        if signed_out:
-            break
-    return signed_out
+    return None
+
+
+def _session_ok(yj: YuJa) -> bool:
+    try:
+        return yj.signed_in()
+    except YujaOfflineError:
+        return False
 
 
 def _transcribe_all(todo: list[Job], opt: Options, report: Report) -> None:

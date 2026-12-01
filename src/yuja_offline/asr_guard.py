@@ -34,6 +34,7 @@ GAP_MIN_ACTIVE = 0.4  # fraction of 100 ms frames that rise clearly above the no
 GAP_MIN_WORDS, GAP_MIN_RATE = 3, 0.4  # a gap repair must recover real speech, not "Okay." over a pause
 FILLERS = {"um", "uh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm", "okay", "ok", "so", "yeah", "right", "the"}
 SPEECH_ABOVE_FLOOR_DB = 15.0
+FLOOR_MIN_DB = -70.0
 
 
 @dataclass(frozen=True)
@@ -54,46 +55,48 @@ def tokens(text: str) -> list[str]:
 
 # --------------------------------------------------------------------------- echo
 class Echo:
-    """Recognises the context string being parroted back."""
+    """Recognises the context string being parroted back.
+
+    Built to never fire on real speech: a lecturer may say one slide title, say it twice, or
+    read two neighbouring titles; only three or more hint terms copied in order, or one term
+    repeated three or more times back to back, count as an echo.
+    """
 
     def __init__(self, context: str) -> None:
         terms = [tokens(t) for t in re.split(r"[.,;:\n]+", context or "")]
         self.terms = [t for t in terms if t]
         self.seq = [tok for t in self.terms for tok in t]
         self.term_of = [i for i, t in enumerate(self.terms) for _ in t]
-        # Identifier-like tokens (e.g. "bioH101") are never spoken that way.
-        self.codes = {t for t in self.seq if re.search(r"\d", t) and re.search(r"[a-z]", t) and len(t) >= 5}
 
     def spans(self, toks: list[str]) -> list[tuple[int, int]]:
         """[start, end) token spans of ``toks`` that copy the context."""
         if not self.seq or not toks:
             return []
-        hits: list[tuple[int, int]] = [(i, i + 1) for i, t in enumerate(toks) if t in self.codes]
-        # Longest common substrings with the context that cross a term boundary.
+        hits: list[tuple[int, int]] = []
+        # Longest common substrings with the context that run across at least three of its terms.
         prev = [0] * (len(self.seq) + 1)
-        best_end: dict[int, tuple[int, int]] = {}
+        best_end: dict[int, int] = {}
         for i in range(1, len(toks) + 1):
             cur = [0] * (len(self.seq) + 1)
             for j in range(1, len(self.seq) + 1):
                 if toks[i - 1] == self.seq[j - 1]:
-                    cur[j] = prev[j - 1] + 1
-                    n = cur[j]
-                    if n >= ECHO_MIN_TOKENS and self.term_of[j - 1] != self.term_of[j - n]:
-                        best_end[i] = max(best_end.get(i, (0, 0)), (n, j))
+                    cur[j] = n = prev[j - 1] + 1
+                    if n >= ECHO_MIN_TOKENS and self.term_of[j - 1] - self.term_of[j - n] >= 2:
+                        best_end[i] = max(best_end.get(i, 0), n)
             prev = cur
-        hits += [(i - n, i) for i, (n, _) in best_end.items()]
-        # A multi-word term repeated back-to-back ("introduction to biology introduction to biology").
+        hits += [(i - n, i) for i, n in best_end.items()]
+        # One multi-word term repeated back to back three or more times: drop the copies, keep the first.
         for term in self.terms:
             n = len(term)
             if n < 2:
                 continue
             i = 0
-            while i + 2 * n <= len(toks):
-                if toks[i:i + n] == term and toks[i + n:i + 2 * n] == term:
-                    j = i + n
-                    while toks[j:j + n] == term:
-                        j += n
-                    hits.append((i, j))
+            while i + LOOP_MIN_REPEATS * n <= len(toks):
+                j = i
+                while toks[j:j + n] == term:
+                    j += n
+                if j - i >= LOOP_MIN_REPEATS * n:
+                    hits.append((i + n, j))
                     i = j
                 else:
                     i += 1
@@ -142,8 +145,9 @@ def suspicious(text: str, finish_reason: str | None, echo: Echo) -> str | None:
     if finish_reason == "length":
         return "truncated"
     toks = tokens(text)
-    if echo.spans(toks):
-        return "echo"
+    hint = set(echo.seq)
+    if echo.spans(toks) or (len(toks) >= 3 and sum(t in hint for t in toks) >= 0.8 * len(toks)):
+        return "echo"  # copied hint, or a chunk that says almost nothing but hint words
     if loops(toks):
         return "loop"
     return None
@@ -160,7 +164,8 @@ def speech_frames(samples, sample_rate: int):
         return np.zeros(0), 0.0
     frames = np.asarray(samples[: n * hop], dtype=np.float32).reshape(n, hop)
     db = 10 * np.log10((frames.astype(np.float64) ** 2).mean(axis=1) + 1e-12)
-    return db, float(np.percentile(db, 10))
+    # Stretches of digital zero would drag the "floor" to -120 dB and make every pause look like speech.
+    return db, max(float(np.percentile(db, 10)), FLOOR_MIN_DB)
 
 
 def dropped_speech(words: list[Word], db, floor: float, duration: float) -> list[Region]:

@@ -49,6 +49,9 @@ def test_clean_for_reading():
                               "no", "edges.", "We", "can", "we", "can", "we", "can", "do", "that", "that", "works."))
     assert " ".join(w.text for w in out) == (
         "Right? Probably this is fine. There are no edges. We can do that that works.")
+    kept = clean_for_reading(W("n", "log", "log", "n", "and", "f", "of", "f", "of", "x", "in", "the", "ER,", "5",
+                               "mm."))
+    assert " ".join(w.text for w in kept) == "N log log n and f of f of x in the ER, 5 mm."
 
 
 def test_markdown_layout():
@@ -76,11 +79,15 @@ CTX = "Introduction to Biology. Coupon collector, Global minimum cut, Edge contr
 
 def test_echo_detection():
     e = g.Echo(CTX)
-    assert e.found_in("then coupon collector global minimum cut edge contraction and")  # crosses terms
-    assert e.found_in("BIOH1-01")  # identifier never spoken like that
-    assert e.found_in("introduction to biology introduction to biology")  # repeated term
+    assert e.found_in("then coupon collector global minimum cut edge contraction and")  # 3 terms in order
+    assert e.found_in("introduction to biology introduction to biology introduction to biology")  # term x3
     assert not e.found_in("so the global minimum cut is what we want")  # one term, naturally spoken
+    assert not e.found_in("Karger's algorithm. Karger's algorithm picks an edge")  # a title said twice
+    assert not e.found_in("from the coupon collector to the global minimum cut")  # two titles read out
+    assert not g.Echo("Chemistry. H2SO4, COVID-19").found_in("dilute H2SO4 and COVID-19 testing")  # identifiers
     assert not g.Echo("").found_in("anything at all")
+    assert g.suspicious("Introduction to Biology. Introduction to Biology.", "eos", e) == "echo"  # hint-only chunk
+    assert g.suspicious("okay so the global minimum cut is next", "eos", e) is None
 
 
 def test_loops_only_flag_long_repeats():
@@ -93,7 +100,7 @@ def test_loops_only_flag_long_repeats():
 def test_scrub_removes_echo_and_loop_keeps_speech():
     words = W("so", "we", "stop.", *["BIOH1-01", "Analysis", "of", "Algorithms"] * 5, "Okay", "back.")
     out = g.scrub(words, g.Echo("BIOH1-01 Introduction to Biology"))
-    assert [w.text for w in out] == ["so", "we", "stop.", "Okay", "back."]
+    assert [w.text for w in out] == ["so", "we", "stop.", "BIOH1-01", "Analysis", "of", "Algorithms", "Okay", "back."]
 
 
 def test_dropped_speech_and_surgery():
@@ -147,3 +154,18 @@ def test_stretched_words_are_shrunk():
     from yuja_offline.captions import tidy
     out = tidy([Word(0, 0.3, "So"), Word(0.4, 11.0, "Okay,"), Word(11.1, 11.4, "right.")])
     assert all(w.end - w.start <= 1.5 for w in out) and out[1].end == 11.0  # kept next to the following speech
+
+
+def test_digital_silence_does_not_fake_speech():
+    import numpy as np
+
+    audio = np.zeros(16000 * 20, dtype=np.float32)
+    audio[16000 * 5:16000 * 6] = 0.0005  # faint room noise only
+    db, floor = g.speech_frames(audio, 16000)
+    assert floor >= g.FLOOR_MIN_DB and not g.has_speech(db, floor, 0, 20)
+
+
+def test_equal_timestamps_never_overlap():
+    ws = [Word(5.0, 5.0, f"w{i}") for i in range(30)] + [Word(5.0, 6.0, "end.")]
+    cues = words_to_cues(ws)
+    assert all(c.end > c.start for c in cues) and all(a.end <= b.start + 1e-9 for a, b in zip(cues, cues[1:]))

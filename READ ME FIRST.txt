@@ -22,3 +22,9 @@ USE
 TROUBLE?
   In Terminal, type:  yuja doctor
   It checks everything and says what to fix.
+
+  YuJa signs you out after about 30 minutes without activity; the sign-in window
+  simply opens again when needed.
+
+REMOVE IT
+  Double-click "Uninstall.command". Your downloaded lectures are kept.

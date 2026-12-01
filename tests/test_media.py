@@ -61,4 +61,17 @@ def test_silence_and_wav(clips, tmp_path):
 
 def test_frames(clips, tmp_path):
     shots = media.frames(clips[2], tmp_path, every=1.0)
-    assert len(shots) >= 3 and shots[1][0] == 1.0
+    assert len(shots) >= 3 and 0.85 <= shots[1][0] - shots[0][0] <= 1.05  # real timestamps, ~every 1 s
+
+
+def test_mux_takes_audio_from_the_chosen_input(tmp_path):
+    mic = make(tmp_path / "mic.mp4", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "4", "-c:a", "aac")
+    cam = make(tmp_path / "cam.mp4", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5:duration=4", "-f", "lavfi",
+               "-i", "sine=frequency=300:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+               "-shortest")
+    out = media.mux([media.Input(mic, 0, "Lecture audio"), media.Input(cam, 0, "Angle 1")], tmp_path / "o.mp4",
+                    audio_from=1)
+    info = media.probe(out)
+    assert (info.video, info.audio) == (1, 1) and not media.is_silent(out, 4.0)  # the camera's sound, not the dead mic
+    audio_only = media.mux([media.Input(cam, 0, "Angle 1")], tmp_path / "o.m4a", video=False)
+    assert media.probe(audio_only).video == 0 and media.probe(audio_only).audio == 1

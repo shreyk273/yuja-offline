@@ -1,6 +1,10 @@
 version = 1
 revision = 5
 requires-python = ">=3.12"
+resolution-markers = [
+    "platform_release >= '22.6' or sys_platform != 'darwin'",
+    "platform_release < '22.6' and sys_platform == 'darwin'",
+]
 
 [[package]]
 name = "annotated-doc"
@@ -390,8 +394,28 @@ wheels = [
 
 [[package]]
 name = "playwright"
+version = "1.56.0"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_release < '22.6' and sys_platform == 'darwin'",
+]
+dependencies = [
+    { name = "greenlet" },
+    { name = "pyee" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6b/31/a5362cee43f844509f1f10d8a27c9cc0e2f7bdce5353d304d93b2151c1b1/playwright-1.56.0-py3-none-macosx_10_13_x86_64.whl", hash = "sha256:b33eb89c516cbc6723f2e3523bada4a4eb0984a9c411325c02d7016a5d625e9c", size = 40611424, upload-time = "2025-11-11T18:39:10.175Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/95/347eef596d8778fb53590dc326c344d427fa19ba3d42b646fce2a4572eb3/playwright-1.56.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:b228b3395212b9472a4ee5f1afe40d376eef9568eb039fcb3e563de8f4f4657b", size = 39400228, upload-time = "2025-11-11T18:39:13.915Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/54/6ad97b08b2ca1dfcb4fbde4536c4f45c0d9d8b1857a2d20e7bbfdf43bf15/playwright-1.56.0-py3-none-macosx_11_0_universal2.whl", hash = "sha256:0ef7e6fd653267798a8a968ff7aa2dcac14398b7dd7440ef57524e01e0fbbd65", size = 40611424, upload-time = "2025-11-11T18:39:17.093Z" },
+]
+
+[[package]]
+name = "playwright"
 version = "1.65.2"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "platform_release >= '22.6' or sys_platform != 'darwin'",
+]
 dependencies = [
     { name = "greenlet" },
 ]
@@ -538,6 +562,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ed/1d/0e2d5bb47dc729ddf21fb846cb1ac85baf6290eca5ef1ee3d871712496f4/pydantic_core-2.50.5-graalpy313-graalpy253_313_native-macosx_11_0_arm64.whl", hash = "sha256:d7826407ed74ff8e6cc6e6df7ffbf180e9b449ab1516f28eb5f6e2a489bc5129", size = 2054207, upload-time = "2026-11-19T12:56:17.916Z" },
     { url = "https://files.pythonhosted.org/packages/59/61/f1b75d2dffa662c4326adc6b16881f98158717cfd461936c2f0c36d9d1c8/pydantic_core-2.50.5-graalpy313-graalpy253_313_native-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c415a8da7c89a3dd32d988a9117bf0a52371769b77b0943bcfd50b281ecefb8d", size = 2125491, upload-time = "2026-11-19T12:56:19.202Z" },
     { url = "https://files.pythonhosted.org/packages/e5/78/104a8c414f58132acaa6b2ce4cc3441b8cc556df0f7fcc9ca8c07473f17a/pydantic_core-2.50.5-graalpy313-graalpy253_313_native-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ea7429e3adb2f2fd81e2d6e8942e5c1cd760a6e6be5b7574d2ee5499b5e19e67", size = 2284742, upload-time = "2026-11-19T12:56:20.825Z" },
+]
+
+[[package]]
+name = "pyee"
+version = "13.0.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8b/04/e7c1fe4dc78a6fdbfd6c337b1c3732ff543b8a397683ab38378447baa331/pyee-13.0.1.tar.gz", hash = "sha256:0b931f7c14535667ed4c7e0d531716368715e860b988770fc7eb8578d1f67fc8", size = 31655, upload-time = "2026-02-14T21:12:28.044Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a0/c4/b4d4827c93ef43c01f599ef31453ccc1c132b353284fc6c87d535c233129/pyee-13.0.1-py3-none-any.whl", hash = "sha256:af2f8fede4171ef667dfded53f96e2ed0d6e6bd7ee3bb46437f77e3b57689228", size = 15659, upload-time = "2026-02-14T21:12:26.263Z" },
 ]
 
 [[package]]
@@ -779,7 +815,8 @@ dependencies = [
     { name = "httpx" },
     { name = "imageio-ffmpeg" },
     { name = "mlx-qwen3-asr", marker = "platform_machine == 'arm64' and platform_release >= '23' and sys_platform == 'darwin'" },
-    { name = "playwright" },
+    { name = "playwright", version = "1.56.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_release < '22.6' and sys_platform == 'darwin'" },
+    { name = "playwright", version = "1.65.2", source = { registry = "https://pypi.org/simple" }, marker = "platform_release >= '22.6' or sys_platform != 'darwin'" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'" },
     { name = "rich" },
     { name = "typer" },
@@ -795,7 +832,8 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "imageio-ffmpeg", specifier = ">=0.6" },
     { name = "mlx-qwen3-asr", marker = "platform_machine == 'arm64' and platform_release >= '23' and sys_platform == 'darwin'", specifier = ">=0.4.4,<0.5" },
-    { name = "playwright", specifier = ">=1.65.2" },
+    { name = "playwright", marker = "platform_release >= '22.6' or sys_platform != 'darwin'", specifier = ">=1.65.2" },
+    { name = "playwright", marker = "platform_release < '22.6' and sys_platform == 'darwin'", specifier = ">=1.49,<1.57" },
     { name = "pyobjc-framework-vision", marker = "sys_platform == 'darwin'", specifier = ">=13.1" },
     { name = "rich", specifier = ">=14,<16" },
     { name = "typer", specifier = ">=0.20,<1" },

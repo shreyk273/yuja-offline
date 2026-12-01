@@ -12,7 +12,9 @@ dependencies = [
     "imageio-ffmpeg>=0.6",
     # Transcription: Apple Silicon on macOS 14+ only (MLX has no wheels elsewhere); downloads work everywhere.
     "mlx-qwen3-asr>=0.4.4,<0.5 ; platform_machine == 'arm64' and sys_platform == 'darwin' and platform_release >= '23'",
-    "playwright>=1.65.2",
+    # Sign-in browser driver. Its newest releases need macOS 13.5+ (Darwin 22.6); older Macs get one that runs there.
+    "playwright>=1.65.2 ; sys_platform != 'darwin' or platform_release >= '22.6'",
+    "playwright>=1.49,<1.57 ; sys_platform == 'darwin' and platform_release < '22.6'",
     "pyobjc-framework-vision>=13.1 ; sys_platform == 'darwin'",
     "rich>=14,<16",
     "typer>=0.20,<1",

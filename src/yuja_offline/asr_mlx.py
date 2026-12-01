@@ -8,6 +8,7 @@ in. See :mod:`yuja_offline.asr_guard` for the detection rules.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -38,10 +39,28 @@ def _ram_gb() -> float:
     return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
 
 
+def _complete(repo: Path) -> bool:
+    """All weight files of a cached model are present (an interrupted download leaves some missing)."""
+    if any(repo.glob("blobs/*.incomplete")):
+        return False
+    for snap in repo.glob("snapshots/*"):
+        index = snap / "model.safetensors.index.json"
+        if index.exists():
+            try:
+                shards = set(json.loads(index.read_text())["weight_map"].values())
+            except (OSError, ValueError, KeyError):
+                return False
+            if shards and all((snap / f).exists() for f in shards):
+                return True
+        elif any(snap.glob("*.safetensors")):
+            return True
+    return False
+
+
 def _ensure_models(files: tuple[str, ...], size_gb: float) -> None:
     """Explain (and check disk space for) the one-time model download."""
     hub = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "hub"
-    missing = [m for m in files if not (hub / f"models--{m.replace('/', '--')}" / "snapshots").exists()]
+    missing = [m for m in files if not _complete(hub / f"models--{m.replace('/', '--')}")]
     if not missing:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")  # cached: don't contact huggingface.co at all
         return
@@ -108,7 +127,13 @@ def transcribe(wav: Path, context: str, on_progress: ProgressFn | None = None) -
             new = []  # echo/loop over silence: nothing was said, and re-decoding would invent something
         else:
             a, b = int(region.start * SAMPLE_RATE), int(region.end * SAMPLE_RATE)
-            new = guard.scrub(_words(decode(audio[a:b], ""), offset=region.start), guard.Echo(""))
+            # Only an echo is caused by the hint; a stutter loop or a cut-off keeps it (better jargon),
+            # falling back to no hint if the redo is still bad.
+            hint = "" if region.reason == "echo" else context
+            redo = decode(audio[a:b], hint)
+            if hint and any(guard.suspicious(c.get("text", ""), c.get("finish_reason"), echo) for c in redo.chunks or []):
+                hint, redo = "", decode(audio[a:b], "")
+            new = guard.scrub(_words(redo, offset=region.start), guard.Echo(hint))
         before = sum(region.start <= w.start < region.end for w in words)
         words = guard.insert(words, region, new) if region.reason == "gap" else guard.splice(words, region, new)
         repairs.append({"start": round(region.start, 2), "end": round(region.end, 2), "reason": region.reason,

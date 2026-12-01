@@ -3,6 +3,13 @@
 # Needs only an internet connection: no Homebrew, Xcode, git or admin password.
 set -euo pipefail
 
+fail() {
+  echo
+  echo "✗ Installation didn't finish: $1"
+  echo "  Check your internet connection and run it again. Anything already installed still works."
+  exit 1
+}
+
 # An Apple Silicon Mac in a Rosetta (Intel) Terminal: install natively, or transcription is lost.
 if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
   exec arch -arm64 /bin/bash "$0" "$@"
@@ -14,21 +21,30 @@ ORIGINAL_PATH="$PATH"
 BIN="$HOME/.local/bin"
 TOOLS="$HOME/Library/Application Support/yuja-offline/uv"
 UV="$TOOLS/uv"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
 
-if [ ! -x "$UV" ]; then  # a private uv, so an existing (e.g. Intel Homebrew) one is never used
+if [ ! -x "$UV" ]; then  # a private uv: never touches (or depends on) one you may already have
   echo "• Getting uv, the Python installer from astral.sh…"
   mkdir -p "$TOOLS"
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$TOOLS" UV_NO_MODIFY_PATH=1 \
-    INSTALLER_NO_MODIFY_PATH=1 sh >/dev/null
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="$TOOLS" sh >/dev/null 2>&1 \
+    || fail "couldn't download uv from astral.sh"
+  [ -x "$UV" ] || fail "uv didn't install correctly"
 fi
 
-echo "• Installing the yuja command (first time: a few minutes)…"
-CONSTRAINTS="$(mktemp)"
-trap 'rm -f "$CONSTRAINTS"' EXIT
+echo "• Downloading the components (first time: a few minutes)…"
 # Pin exactly the versions that were tested (uv tool install otherwise ignores uv.lock).
-"$UV" export --frozen --no-hashes --no-dev --no-emit-project -o "$CONSTRAINTS" >/dev/null 2>&1 || : >"$CONSTRAINTS"
-UV_TOOL_BIN_DIR="$BIN" "$UV" tool install --force --reinstall --python 3.12 --managed-python \
-  --constraints "$CONSTRAINTS" --quiet .
+if ! "$UV" export --frozen --no-hashes --no-dev --no-emit-project -o "$STAGE/constraints.txt" >/dev/null 2>&1; then
+  echo "  (couldn't read the tested version list; using the newest compatible versions)"
+  : >"$STAGE/constraints.txt"
+fi
+INSTALL=(tool install --python 3.12 --managed-python --constraints "$STAGE/constraints.txt" --quiet .)
+# 1) Into a throw-away copy first: an interrupted download leaves the current install untouched.
+UV_TOOL_DIR="$STAGE/tools" UV_TOOL_BIN_DIR="$STAGE/bin" "$UV" "${INSTALL[@]}" \
+  || fail "couldn't download everything that's needed"
+# 2) Swap in the new version, using only what was just downloaded.
+echo "• Installing…"
+UV_TOOL_BIN_DIR="$BIN" "$UV" "${INSTALL[@]}" --force --reinstall --offline || fail "couldn't install the yuja command"
 
 # Make `yuja` available in every new Terminal window.
 case ":$ORIGINAL_PATH:" in
@@ -39,13 +55,13 @@ esac
 
 # A double-clickable launcher on the Desktop (made here, so macOS doesn't block it).
 LAUNCHER="$HOME/Desktop/YuJa Offline.command"
-if [ -d "$HOME/Desktop" ]; then
-  printf '#!/bin/bash\n"$HOME/.local/bin/yuja"\necho\nread -n 1 -s -r -p "Press any key to close this window."\n' \
-    >"$LAUNCHER"
+WHERE="open Terminal and type:  yuja"
+if [ -d "$HOME/Desktop" ] && printf '#!/bin/bash\n"$HOME/.local/bin/yuja"\necho\nread -n 1 -s -r -p "Press any key to close this window."\n' >"$LAUNCHER" 2>/dev/null; then
   chmod +x "$LAUNCHER"
+  WHERE="double-click “YuJa Offline” on your Desktop, or $WHERE"
 fi
 
 echo
 "$BIN/yuja" doctor || true
 echo
-echo "Done! Double-click “YuJa Offline” on your Desktop, or open Terminal and type:  yuja"
+echo "Done! To start, $WHERE"
