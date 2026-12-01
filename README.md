@@ -31,6 +31,22 @@ Transcription is set up for lectures in English.
 
 **Uninstall:** double-click **Uninstall.command** (or `bash uninstall.sh`). Your downloaded lectures are kept.
 
+### Linux with an NVIDIA GPU
+
+The same speech models also run on NVIDIA GPUs (engine `qwen3-cuda`, picked automatically):
+
+```bash
+git clone <this repo> && cd yuja-offline
+uv sync --extra cuda
+uv run yuja transcribe lecture.mp4        # or: uv run yuja get …  after  uv run yuja login …
+```
+
+On an RTX 4090, a 95-minute lecture takes about 50 s, versus about 8.5 min on an M5 MacBook. Lectures
+go to `~/Videos/YuJa`. A handy split: download on the Mac, which holds the YuJa sign-in, copy the
+`.mp4` across (e.g. `scp`), and transcribe on the PC. Sign-in cookies never leave the
+Mac. For a large backlog in one run, `uv sync --extra vllm` plus `YUJA_CUDA_BACKEND=vllm` brings
+each lecture after the first down to about 15 s. It needs ~21 GB of VRAM and ~40 s to start.
+
 ## Use
 
 The easiest way is the guided mode: run `yuja` with nothing after it. It asks for your school's YuJa
