@@ -138,9 +138,13 @@ def get(
         except YujaError as e:
             console.print(f"[red]  skipped {v}: {e}[/]")
     if opt.transcribe:
-        for i, job in enumerate(jobs, 1):
-            if len(jobs) > 1:
-                console.print(f"[bold]Transcribing {i}/{len(jobs)}:[/] {job.video.title}")
+        todo_asr = [j for j in jobs if not j.silent]
+        for j in jobs:
+            if j.silent:
+                transcribe_job(j, opt)  # just cleans up its temporary files
+        for i, job in enumerate(todo_asr, 1):
+            if len(todo_asr) > 1:
+                console.print(f"[bold]Transcribing {i}/{len(todo_asr)}:[/] {job.video.title}")
             transcribe_job(job, opt)
     if not jobs:
         console.print("Nothing new to do.")
@@ -156,12 +160,18 @@ def transcribe_cmd(
     media.require_ffmpeg()
     import tempfile
 
+    from . import slides as slides_mod
+
     for f in files:
         with tempfile.TemporaryDirectory() as td:
-            wav = media.to_asr_wav(f, Path(td) / "a.wav")
             console.print(f"[bold]{f.name}[/]")
-            words, meta = run_asr(wav, engine=engine, context=context)
-            for p in captions.write_all(words, f.with_suffix(""), meta):
+            has_video = any(s.get("codec_type") == "video" for s in media.probe(f).get("streams", []))
+            sl = slides_mod.extract(f) if has_video else []
+            ctx = ". ".join(x for x in (context, slides_mod.context_terms(sl)) if x)
+            wav = media.to_asr_wav(f, Path(td) / "a.wav")
+            words, meta = run_asr(wav, engine=engine, context=ctx)
+            meta.update(title=f.stem, model=meta.get("model", "").split("/")[-1])
+            for p in captions.write_all(words, f.with_suffix(""), meta, sl):
                 console.print(f"  wrote {p.name}")
 
 

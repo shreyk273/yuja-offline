@@ -11,7 +11,7 @@ from pathlib import Path
 from rich.console import Console
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TimeRemainingColumn, TransferSpeedColumn
 
-from . import captions, media
+from . import captions, media, slides as slides_mod
 from .download import LinkExpired, download, download_hls
 from .transcribe import transcribe
 from .yuja import Course, Stream, Video, YuJa, safe_name
@@ -40,6 +40,7 @@ class Job:
     stem: Path  # folder / "<title>" (no extension)
     media_file: Path | None = None
     asr_source: Path | None = None
+    video_files: list[Path] | None = None
     silent: bool = False
 
 
@@ -130,6 +131,7 @@ def fetch(yj: YuJa, video_pid: int, node_pid: int | None, auth_code: int | None,
     # Pick the audio we'll transcribe: the dedicated mic stream if present.
     src = files[audio[0].name] if audio else next((files[s.name] for s in videos if media.has_audio(files[s.name])), None)
     job.asr_source = src
+    job.video_files = [files[s.name] for s in videos if s.name in files]
     if src is not None and media.is_silent(src):
         job.silent = True
         console.print("  [yellow]this recording is silent (empty room / cancelled class?) — skipping transcript[/]")
@@ -146,7 +148,7 @@ def fetch(yj: YuJa, video_pid: int, node_pid: int | None, auth_code: int | None,
     return job
 
 
-def build_context(job: Job, extra: str) -> str:
+def build_context(job: Job, extra: str, slide_terms: str = "") -> str:
     parts = []
     if job.course:
         parts.append(f"{job.course.code} {job.course.name}")
@@ -155,30 +157,72 @@ def build_context(job: Job, extra: str) -> str:
         parts.append(" ".join(l.strip() for l in vocab.read_text().splitlines() if l.strip() and not l.startswith("#")))
     if extra:
         parts.append(extra)
+    if slide_terms:
+        parts.append(slide_terms)
     return ". ".join(p for p in parts if p)
 
 
-def transcribe_job(job: Job, opt: Options) -> list[Path]:
-    if job.silent or job.asr_source is None:
+def _slides_for(job: Job) -> list:
+    """OCR the angle that shows the most text (the screen/slides capture, not the room camera)."""
+    vids = [v for v in (job.video_files or []) if v.exists()]
+    if not vids:
         return []
-    wav = job.folder / ".streams" / str(job.video.video_pid) / "asr.wav"
+    try:
+        best = vids[0] if len(vids) == 1 else max(vids, key=slides_mod.text_amount)
+        with console.status("  reading slides…"):
+            return slides_mod.extract(best)
+    except Exception as e:  # OCR is a bonus; never fail the lecture over it
+        console.print(f"  [yellow]slide reading skipped: {e}[/]")
+        return []
+
+
+def _md_meta(job: Job) -> dict:
+    v, c = job.video, job.course
+    from .paths import load_config
+
+    host = (load_config().get("base_url") or "").split("://")[-1]
+    return {
+        "title": v.title,
+        "course": c.code if c else "",
+        "course_name": c.name if c else "",
+        "course_full": f"{c.code} {c.name} ({c.term})" if c else "",
+        "date": v.date,
+        "duration": v.duration,
+        "source": f"YuJa recording ({host}, video {v.video_pid})" if host else f"YuJa video {v.video_pid}",
+    }
+
+
+def transcribe_job(job: Job, opt: Options) -> list[Path]:
+    work = job.folder / ".streams" / str(job.video.video_pid)
+    if job.silent or job.asr_source is None:
+        if not opt.keep_streams:
+            shutil.rmtree(work, ignore_errors=True)
+        return []
+    slides = _slides_for(job)
+    if slides:
+        console.print(f"  read {len(slides)} slide views")
+    wav = work / "asr.wav"
     media.to_asr_wav(job.asr_source, wav)
-    ctx = build_context(job, opt.context)
+    ctx = build_context(job, opt.context, slides_mod.context_terms(slides) if slides else "")
     t0 = time.time()
     with Progress(TextColumn("  transcribing"), BarColumn(), TextColumn("{task.percentage:>3.0f}%"),
                   TimeRemainingColumn(), console=console, transient=True) as prog:
         task = prog.add_task("asr", total=1.0)
         words, meta = transcribe(wav, engine=opt.engine, context=ctx,
                                  on_progress=lambda p: prog.update(task, completed=p))
-    meta.update(seconds=round(time.time() - t0, 1), video_pid=job.video.video_pid, title=job.video.title)
-    outs = captions.write_all(words, job.stem, meta)
+    meta.update(seconds=round(time.time() - t0, 1), video_pid=job.video.video_pid)
+    meta.update(_md_meta(job))
+    meta["model"] = meta.get("model", "").split("/")[-1]  # "Qwen3-ASR-1.7B"
+    outs = captions.write_all(words, job.stem, meta, slides)
     # Embed our transcript as a soft subtitle track too, so it travels with the video.
     if job.media_file and job.media_file.suffix == ".mp4":
         _embed_subs(job.media_file, job.stem.with_suffix(".srt"))
     _record(job, transcribed=True, engine=meta["engine"])
-    console.print(f"  transcript done in {meta['seconds'] / 60:.1f} min → {job.stem.with_suffix('.srt').name}")
+    digest = captions.write_course_digest(job.folder, job.course.code if job.course else job.folder.name)
+    console.print(f"  transcript done in {meta['seconds'] / 60:.1f} min → {job.stem.with_suffix('.md').name}"
+                  + (f" (+ {digest.name})" if digest else ""))
     if not opt.keep_streams:
-        shutil.rmtree(job.folder / ".streams" / str(job.video.video_pid), ignore_errors=True)
+        shutil.rmtree(work, ignore_errors=True)
     return outs
 
 

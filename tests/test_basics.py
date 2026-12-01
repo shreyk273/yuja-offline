@@ -40,3 +40,25 @@ def test_cues_are_readable_and_never_overlap():
     assert all(a.end <= b.start + 1e-9 for a, b in zip(cues, cues[1:]))
     assert to_srt(cues).startswith("1\n00:00:00,000 --> ")
     assert to_vtt(cues).startswith("WEBVTT\n\n00:00:00.000 --> ")
+
+
+def test_clean_for_reading_drops_fillers_and_stutters():
+    from yuja_offline.captions import clean_for_reading
+
+    ws = [Word(i, i + 0.5, t) for i, t in enumerate(
+        ["right?", "Um,", "probably", "this", "is", "fine.", "There,", "there,", "there", "are", "no", "edges."])]
+    assert " ".join(w.text for w in clean_for_reading(ws)) == "Right? Probably this is fine. There are no edges."
+
+
+def test_markdown_has_header_outline_and_slide_markers():
+    from yuja_offline.captions import to_markdown
+    from yuja_offline.slides import Slide
+
+    ws = [Word(i * 0.5, i * 0.5 + 0.4, f"w{i}" + ("." if i % 10 == 9 else "")) for i in range(200)]
+    sl = [Slide(0, 40, "Intro", ["Intro", "first bullet"]), Slide(40, 90, "Karger's algorithm", ["Karger's algorithm"]),
+          Slide(90, 100, "Flash", ["Flash"])]  # < 20 s: not shown
+    md = to_markdown(ws, sl, {"title": "BIOH1 01 2026-11-24", "course_name": "Introduction to Biology"})
+    assert md.startswith("# BIOH1 01 2026-11-24 — Introduction to Biology\n")
+    assert "## Slides covered" in md and "2. [0:00:40] Karger's algorithm" in md and "Flash" not in md
+    assert "### [0:00:00] Slide: Intro\n\n> first bullet" in md
+    assert "\n[0:00:00] W0 " in md

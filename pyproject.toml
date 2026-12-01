@@ -12,6 +12,7 @@ dependencies = [
     "httpx>=0.29.0",
     "mlx-qwen3-asr>=0.4.4 ; platform_machine == 'arm64' and sys_platform == 'darwin'",
     "playwright>=1.65.2",
+    "pyobjc-framework-vision>=13.1 ; sys_platform == 'darwin'",
     "rich>=15.0.0",
     "typer>=0.29.3",
 ]
