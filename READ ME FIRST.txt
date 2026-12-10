@@ -1,4 +1,5 @@
 YuJa Offline: download your lectures to watch in any video player.
+Only for recordings your account may watch. Not affiliated with YuJa.
 
 INSTALL (once, about 2 minutes, needs internet)
   1. Double-click "Install.command".

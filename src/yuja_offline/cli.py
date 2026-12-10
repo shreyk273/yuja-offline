@@ -87,7 +87,7 @@ def courses(term: Annotated[str | None, typer.Option(help="Only terms containing
 
 
 @app.command()
-def lectures(course: Annotated[str, typer.Argument(help="Course code (e.g. 'BIOH1') or channel id")]) -> None:
+def lectures(course: Annotated[str, typer.Argument(help="Course code (e.g. 'BIO 101') or channel id")]) -> None:
     """List the recordings in one course (✓ = already saved)."""
     yj = _client()
     c = yj.find_course(course)
@@ -105,9 +105,9 @@ def lectures(course: Annotated[str, typer.Argument(help="Course code (e.g. 'BIOH
 
 @app.command()
 def get(
-    targets: Annotated[list[str], typer.Argument(help="Course codes (e.g. 'BIOH1') and/or video links")],
+    targets: Annotated[list[str], typer.Argument(help="Course codes (e.g. 'BIO 101') and/or video links")],
     pick: Annotated[str, typer.Option(help="Which lectures of each course: all, new, 'last 3', '1,4,6-9'")] = "all",
-    out: Annotated[Path | None, typer.Option("--out", "-o", help="Library folder (default ~/Movies/YuJa)")] = None,
+    out: Annotated[Path | None, typer.Option("--out", "-o", help="Library folder (default ~/Movies/YuJa on macOS, ~/Videos/YuJa elsewhere)")] = None,
     audio_only: Annotated[bool, typer.Option("--audio-only", help="Keep only the audio (small files)")] = False,
     main_angle: Annotated[bool, typer.Option("--main-angle", help="Only the first camera/screen angle")] = False,
     transcript: Annotated[bool | None, typer.Option(
@@ -222,7 +222,7 @@ def _ours(stem: Path) -> bool:
 
 
 @app.command()
-def follow(course: Annotated[str, typer.Argument(help="Course code, e.g. 'BIOH1'")]) -> None:
+def follow(course: Annotated[str, typer.Argument(help="Course code, e.g. 'BIO 101'")]) -> None:
     """Add a course to `yuja sync`."""
     c = _client().find_course(course)
     cfg = load_config()
@@ -256,7 +256,7 @@ def sync(
     """Fetch (and transcribe) new lectures in every course you follow."""
     follows = load_config().get("follow", {})
     if not follows:
-        raise YujaOfflineError("You're not following any course yet:  yuja follow \"BIOH1\"")
+        raise YujaOfflineError("You're not following any course yet:  yuja follow \"BIO 101\"")
     yj = _client()
     listed = {str(c.node_pid): c for c in yj.courses()}
     opt = pipeline.Options(library=default_library(), video=not audio_only, transcribe=_want_transcript(transcript))

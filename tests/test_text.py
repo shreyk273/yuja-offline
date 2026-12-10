@@ -56,38 +56,38 @@ def test_clean_for_reading():
 
 def test_markdown_layout():
     ws = [Word(i * 0.5, i * 0.5 + 0.4, f"w{i}" + ("." if i % 10 == 9 else "")) for i in range(200)]
-    sl = [Slide(0, 40, "Intro", ["Intro", "first bullet"]), Slide(40, 90, "Karger's algorithm", ["Karger's algorithm"]),
+    sl = [Slide(0, 40, "Intro", ["Intro", "first bullet"]), Slide(40, 90, "Mendel's experiments", ["Mendel's experiments"]),
           Slide(90, 100, "Flash", ["Flash"])]  # < 20 s: not shown
-    md = to_markdown(ws, sl, {"title": "BIOH1 01 2026-11-24", "course_name": "Introduction to Biology"})
-    assert md.startswith("# BIOH1 01 2026-11-24 — Introduction to Biology\n")
-    assert "## Slides covered" in md and "2. [0:00:40] Karger's algorithm" in md and "Flash" not in md
+    md = to_markdown(ws, sl, {"title": "BIO 101 01 2026-11-24", "course_name": "Introduction to Biology"})
+    assert md.startswith("# BIO 101 01 2026-11-24 — Introduction to Biology\n")
+    assert "## Slides covered" in md and "2. [0:00:40] Mendel's experiments" in md and "Flash" not in md
     assert "### [0:00:00] Slide: Intro\n\n> first bullet" in md
     assert "\n[0:00:00] W0 " in md
-    digest = course_digest("BIOH1-01", [("L1", md), ("L2", md)])
-    assert digest.startswith("# BIOH1-01 — all lecture transcripts") and "\n## BIOH1 01 2026-11-24" in digest
+    digest = course_digest("BIO-101-01", [("L1", md), ("L2", md)])
+    assert digest.startswith("# BIO-101-01 — all lecture transcripts") and "\n## BIO 101 01 2026-11-24" in digest
 
 
 def test_context_terms_skip_formulas():
-    sl = [Slide(0, 10, "Karger's contraction algorithm", ["Pick an edge uniformly at random", "Pr[C] ≥ 2/n(n-1)"])]
+    sl = [Slide(0, 10, "Mendel's pea experiments", ["Pick an edge uniformly at random", "Pr[C] ≥ 2/n(n-1)"])]
     ctx = context_terms(sl)
-    assert ctx.startswith("Karger's contraction algorithm") and "Pr[C]" not in ctx
+    assert ctx.startswith("Mendel's pea experiments") and "Pr[C]" not in ctx
 
 
 # ---- guards
-CTX = "Introduction to Biology. Coupon collector, Global minimum cut, Edge contraction, BIOH1-01"
+CTX = "Introduction to Biology. Cell membrane, Mitotic spindle, Crossing over, BIO-101-01"
 
 
 def test_echo_detection():
     e = g.Echo(CTX)
-    assert e.found_in("then coupon collector global minimum cut edge contraction and")  # 3 terms in order
+    assert e.found_in("then cell membrane mitotic spindle crossing over and")  # 3 terms in order
     assert e.found_in("introduction to biology introduction to biology introduction to biology")  # term x3
-    assert not e.found_in("so the global minimum cut is what we want")  # one term, naturally spoken
-    assert not e.found_in("Karger's algorithm. Karger's algorithm picks an edge")  # a title said twice
-    assert not e.found_in("from the coupon collector to the global minimum cut")  # two titles read out
+    assert not e.found_in("so the mitotic spindle is what we want")  # one term, naturally spoken
+    assert not e.found_in("Mendel's experiments. Mendel's experiments used peas")  # a title said twice
+    assert not e.found_in("from the cell membrane to the mitotic spindle")  # two titles read out
     assert not g.Echo("Chemistry. H2SO4, COVID-19").found_in("dilute H2SO4 and COVID-19 testing")  # identifiers
     assert not g.Echo("").found_in("anything at all")
     assert g.suspicious("Introduction to Biology. Introduction to Biology.", "eos", e) == "echo"  # hint-only chunk
-    assert g.suspicious("okay so the global minimum cut is next", "eos", e) is None
+    assert g.suspicious("okay so the mitotic spindle is next", "eos", e) is None
 
 
 def test_loops_only_flag_long_repeats():
@@ -98,9 +98,9 @@ def test_loops_only_flag_long_repeats():
 
 
 def test_scrub_removes_echo_and_loop_keeps_speech():
-    words = W("so", "we", "stop.", *["BIOH1-01", "Analysis", "of", "Algorithms"] * 5, "Okay", "back.")
-    out = g.scrub(words, g.Echo("BIOH1-01 Introduction to Biology"))
-    assert [w.text for w in out] == ["so", "we", "stop.", "BIOH1-01", "Analysis", "of", "Algorithms", "Okay", "back."]
+    words = W("so", "we", "stop.", *["BIO-101-01", "Introduction", "to", "Biology"] * 5, "Okay", "back.")
+    out = g.scrub(words, g.Echo("BIO-101-01 Introduction to Biology"))
+    assert [w.text for w in out] == ["so", "we", "stop.", "BIO-101-01", "Introduction", "to", "Biology", "Okay", "back."]
 
 
 def test_dropped_speech_and_surgery():

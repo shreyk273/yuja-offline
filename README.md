@@ -1,137 +1,207 @@
 # yuja-offline
 
-Download your YuJa lecture recordings to watch in any player, and get **much better
-transcripts** than YuJa's auto-captions, all on your own Mac.
+A command-line tool that downloads your YuJa lecture recordings so you can watch them offline.
+It can also make new transcripts of them on your own computer, using the open Qwen3-ASR speech models.
 
-- **Signs in like you do:** your school's normal SSO/Duo page in a real browser window. The tool never sees your password.
-- **Original quality:** the lecture mic plus every camera/screen angle, merged into one MP4 in sync, with no re-encoding.
-- **Better transcripts, locally:** Qwen3-ASR-1.7B on Apple Silicon. Nothing is uploaded anywhere.
-- **Reads the slides** (Apple Vision OCR): slide terms steer the transcript toward the right jargon, and slide
-  text appears in the transcript.
-- **AI-ready Markdown:** one `.md` per lecture (plus one per course) to drag into ChatGPT or Claude.
-- **Robust:** downloads resume, finished lectures are skipped, an empty-room recording isn't "transcribed",
-  and one bad lecture never stops the rest.
+It works with any school that uses YuJa. You give it your school's YuJa address and sign in
+through your school's normal login page.
+
+This is for recordings your own account is allowed to watch. It uses the same requests the YuJa
+web player makes, with your session. It is not affiliated with or endorsed by YuJa. Your school
+or instructor may have rules about downloading recordings; follow them, and don't share
+recordings you were not allowed to share.
+
+## Requirements
+
+- macOS or Linux. Windows is not supported.
+- [uv](https://docs.astral.sh/uv/). It installs Python 3.12 for you if needed.
+- A desktop session with a visible browser window, for signing in.
+- Internet access.
+
+You do not need to install ffmpeg. A copy comes with the `imageio-ffmpeg` package.
+
+Downloading works on every supported system. Transcription needs one of:
+
+- A Mac with Apple Silicon (M1 or newer) and macOS 14 or newer. The first run downloads the
+  models: 8.4 GB on Macs with more than 12 GB of memory, 3.7 GB on smaller ones.
+- Linux with an NVIDIA GPU and CUDA drivers. The default backend uses about 11 GB of GPU memory.
+
+Reading slide text from the video (used to help the transcript with technical terms) works on
+macOS only.
+
+Transcription is tuned for English.
 
 ## Install
 
-Works on any Mac (Apple Silicon or Intel, Chrome, Edge or just Safari). No Homebrew, Xcode or admin
-password needed.
+### macOS
 
-1. Double-click **Install.command** (or, in Terminal: `bash install.sh`).
-2. Double-click **YuJa Offline** on your Desktop, or type `yuja` in a new Terminal window.
+Clone the repository, or download it as a zip from GitHub and unzip it. Then in Terminal:
 
-If macOS says it "cannot verify" Install.command, see **READ ME FIRST.txt**.
+```
+cd yuja-offline
+bash install.sh
+```
 
-| | Apple Silicon (M1+), macOS 14+ | Intel Mac, or macOS 13 and older |
-|---|---|---|
-| Download lectures | ✓ | ✓ |
-| Transcripts, slide reading, AI-ready Markdown | ✓ (one-time model download: 8.4 GB; 3.7 GB on 8 GB Macs) | — |
+This installs a private copy of uv and the `yuja` command into `~/.local/bin`, and puts a
+"YuJa Offline" launcher on your Desktop. It does not need Homebrew or an admin password. You can
+also double-click `Install.command`. If macOS blocks it, see `READ ME FIRST.txt`.
 
-Transcription is set up for lectures in English.
+To remove it, run `bash uninstall.sh`. Your downloaded lectures are kept.
 
-**Uninstall:** double-click **Uninstall.command** (or `bash uninstall.sh`). Your downloaded lectures are kept.
+### Linux
 
-### Linux with an NVIDIA GPU
+```
+git clone https://github.com/shreyk273/yuja-offline.git
+cd yuja-offline
+uv sync
+uv run yuja doctor
+```
 
-The same speech models also run on NVIDIA GPUs (engine `qwen3-cuda`, picked automatically):
+For transcription on an NVIDIA GPU, install the extra packages (several GB):
 
-```bash
-git clone <this repo> && cd yuja-offline
+```
 uv sync --extra cuda
-uv run yuja transcribe lecture.mp4        # or: uv run yuja get …  after  uv run yuja login …
 ```
 
-On an RTX 4090, a 95-minute lecture takes about 50 s, versus about 8.5 min on an M5 MacBook. Lectures
-go to `~/Videos/YuJa`. A handy split: download on the Mac, which holds the YuJa sign-in, copy the
-`.mp4` across (e.g. `scp`), and transcribe on the PC. Sign-in cookies never leave the
-Mac. For a large backlog in one run, `uv sync --extra vllm` plus `YUJA_CUDA_BACKEND=vllm` brings
-each lecture after the first down to about 15 s. It needs ~21 GB of VRAM and ~40 s to start.
+Run every command below as `uv run yuja ...` from the project folder.
 
-## Use
+The first sign-in may download a copy of Chromium (about 150 MB) if Chrome or Edge is not
+installed. On some Linux systems that browser needs extra system libraries. If it fails to start,
+run `uv run playwright install-deps chromium` (it uses sudo).
 
-The easiest way is the guided mode: run `yuja` with nothing after it. It asks for your school's YuJa
-address, opens a sign-in window, lists your courses, and downloads what you pick.
-
-Or use commands:
-
-```bash
-yuja login yourschool.yuja.com      # once (the address you see when watching a lecture)
-yuja courses --term "2026 Fall"     # your course channels
-yuja lectures "BIOH1"             # what's in a course, and what you already have
-
-yuja get "BIOH1"                  # every lecture of the course (skips what you have)
-yuja get "BIOH1" --pick new       # only new ones   (also: --pick "last 3", --pick "1,4,6-9")
-yuja get "BIOH1 2025 Winter"      # an older offering of the same course
-yuja get "BIOH1" --no-transcribe  # videos only
-yuja get "BIOH1" --audio-only     # small files: audio + transcript
-yuja get "https://yourschool.yuja.com/V/Video?v=…&node=…"   # one video, by its link
-
-yuja follow "BIOH1"               # then after each class:
-yuja sync
-
-yuja transcribe recording.m4a       # transcribe any local audio/video file
-yuja doctor                         # check that everything works
-yuja logout                         # forget your sign-in on this Mac
-```
-
-Files land in `~/Movies/YuJa/<course>/`:
+## Signing in
 
 ```
-_All lectures - BIOH1-01.md        every transcript in one file, for whole-course questions
-BIOH1 01 2026-11-24.mp4            all angles + audio + transcript as a subtitle track
-BIOH1 01 2026-11-24.md             AI-ready transcript with slide text
-BIOH1 01 2026-11-24.srt / .vtt     subtitles, word for word (VLC/IINA load them automatically)
-BIOH1 01 2026-11-24.words.json     every word with its time, plus the slides
-BIOH1 01 2026-11-24.yuja.srt       YuJa's own captions, for comparison
-vocab.txt                            optional: course jargon, one term per line
+yuja login yourschool.yuja.com
 ```
 
-**Several camera angles:** each becomes a video track; switch with *Video → Video Track* in VLC or IINA. The
-angle showing the slides is put first, since QuickTime only plays the first one.
+Use the address you see in your browser when you watch a lecture. It may be a `yuja.com` address
+or your school's own domain.
 
-**Signing in again:** YuJa signs you out after about 30 idle minutes. If you're at the keyboard, the sign-in
-window simply opens again and the download continues; otherwise `yuja login` and run the same command.
-Finished work is never redone.
+A browser window opens. Sign in as you normally do (SSO, Duo and so on). The tool never sees your
+password. When you reach YuJa, the window closes and the session cookies are saved.
 
-**Using a transcript with an AI:** drag the lecture's `.md` (about 16k tokens for 95 minutes) or the course's
-`_All lectures` file into the chat. The header tells the AI what it is reading; `[h:mm:ss]` marks let it
-point you to the moment in the video.
+The session and settings are stored in:
 
-**Jargon:** slide titles and terms are used automatically. For lectures without slides, add a `vocab.txt`
-to the course folder or pass `--context "Dijkstra, amortized, …"`.
+- macOS: `~/Library/Application Support/yuja-offline/`
+- Linux: `~/.local/share/yuja-offline/`
 
-## How it works
+Set `YUJA_OFFLINE_HOME` to use a different folder. The cookie file is readable only by your user.
 
-YuJa's own web player calls a handful of JSON endpoints after you sign in. This tool calls the same ones
-with your session, so it can only reach recordings your account can already watch (see `yuja.py`).
+YuJa sessions expire after some idle time. The tool tries to renew the session on its own. If it
+can't, it opens the sign-in window again, or tells you to run `yuja login`.
 
-Transcription runs Qwen3-ASR (1.7B on Macs with 16 GB or more, 0.6B on 8 GB Macs) over ~30 s chunks with
-the slide terms as a hint, then double-checks itself: chunks where the model echoed the hint, looped or
-stopped early, and stretches where the microphone hears speech but no words came out, are decoded again
-without the hint, and anything "heard" during dead silence is dropped (see `asr_guard.py`). Slide text is
-read with Apple Vision in a separate, time-limited process; handwriting that OCR turns into gibberish is
-filtered out with the macOS spell checker.
+`yuja logout` deletes the saved session and the sign-in browser profile.
 
-Your session lives in `~/Library/Application Support/yuja-offline/` (private to your user), never in the
-library or this repo. Logs: `~/Library/Logs/yuja-offline.log` (signed links and tokens are redacted).
+## Commands
 
-## Sharing it
+Run `yuja` with no arguments for a guided mode that asks questions and downloads what you pick.
 
-The repo is private. To give it to a friend, commit, run `scripts/make-zip.sh` (it writes
-`YuJa Offline.zip` to your Desktop) and send them the zip. They unzip it, then follow READ ME FIRST.txt.
-They don't need git, a GitHub account, Homebrew or an admin password.
+```
+yuja login [SITE]               sign in
+yuja logout                     forget the sign-in
+yuja courses [--term "2026 Fall"]
+                                list your course channels
+yuja lectures "BIO 101"         list a course's recordings and which ones you already have
+yuja get TARGET...              download (and transcribe) lectures
+yuja transcribe FILE...         transcribe local audio or video files
+yuja follow "BIO 101"           add a course to `yuja sync`
+yuja unfollow "BIO 101"         remove it
+yuja sync                       get new lectures from every followed course
+yuja doctor                     check the setup
+```
 
-## Fair use
+A target for `yuja get` is a course code, or a link to one video copied from the browser:
 
-This is for your own studying and accessibility, for example as part of a disability accommodation.
-Don't redistribute course recordings. Instructors and schools set their own rules about downloads.
+```
+yuja get "BIO 101"
+yuja get "BIO 101 2025 Winter"
+yuja get "https://yourschool.yuja.com/V/Video?v=...&node=..."
+```
+
+Options for `yuja get`:
+
+```
+--pick all|new|"last 3"|"1,4,6-9"   which lectures (numbers as shown by `yuja lectures`)
+--last N                            only the N most recent
+--since YYYY-MM-DD                  only lectures from that date on
+--audio-only                        keep only the audio
+--main-angle                        keep only the first camera or screen angle
+--no-transcribe                     download only
+--context "term, term"              words to help the transcript
+--out FOLDER                        where to save
+--redo                              download and transcribe again
+```
+
+Lectures you already have are skipped. Interrupted downloads resume. Only one download runs at a
+time.
+
+## Output
+
+Lectures are saved to `~/Movies/YuJa` on macOS and `~/Videos/YuJa` on Linux, one folder per
+course. For each lecture:
+
+```
+<lecture>.mp4          all camera/screen angles as separate video tracks, the audio,
+                       and the transcript as a subtitle track
+<lecture>.srt, .vtt    subtitles
+<lecture>.md           transcript with timestamps (and slide text on macOS)
+<lecture>.words.json   every word with its start and end time
+<lecture>.yuja.srt     YuJa's own captions, if it has them
+```
+
+Each course folder also gets `_All lectures - <course>.md` with all transcripts in one file.
+
+The first video track is the angle that shows the slides, because some players only play the
+first track. VLC and IINA can switch tracks.
+
+## Transcription
+
+The engine is chosen automatically:
+
+- `qwen3` on Apple Silicon Macs (MLX).
+- `qwen3-cuda` on Linux with an NVIDIA GPU (the `qwen-asr` package with PyTorch).
+
+Both use Qwen3-ASR for the text and Qwen3-ForcedAligner for word timings. Audio is decoded in
+30-second pieces. Pieces where the model repeated the hint, looped, or stopped early are decoded
+again, and words "heard" during silence are dropped.
+
+The course name and any slide text are passed to the model as a hint. To add your own terms,
+put a `vocab.txt` file (one term per line) in the course folder, or pass `--context`.
+
+Settings for `qwen3-cuda`, as environment variables:
+
+- `YUJA_CUDA_BACKEND=vllm` uses vLLM instead of transformers. It is faster for many lectures in
+  one run but takes about 21 GB of GPU memory. Install it with `uv sync --extra vllm`
+  (x86_64 only).
+- `YUJA_CUDA_BATCH` sets how many pieces are decoded together (default 16, or 64 with vLLM).
+- `YUJA_VLLM_GPU_FRACTION` sets vLLM's share of GPU memory (default 0.4).
+
+Models are stored in the Hugging Face cache (`~/.cache/huggingface`).
+
+## Limits
+
+- It only reaches recordings your account can already watch in YuJa.
+- It depends on YuJa's web API, which is not documented and may change.
+- Signing in needs a graphical browser window. It does not work on a headless server.
+- Transcription is not available on Intel Macs, macOS 13 or older, Linux without an NVIDIA GPU,
+  or Windows. Downloading still works on Intel Macs and Linux.
+- Tested at one school. Other YuJa sites may differ.
+
+## Logs
+
+- macOS: `~/Library/Logs/yuja-offline.log`
+- Linux: `~/.local/share/yuja-offline/yuja-offline.log`
+
+Signed links and tokens are removed from the log.
 
 ## Development
 
-```bash
-uv sync && uv run pytest
+```
+uv sync
+uv run pytest
 ```
 
 ## License
 
-MIT
+MIT. See `LICENSE`.

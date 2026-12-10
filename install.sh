@@ -3,6 +3,11 @@
 # Needs only an internet connection: no Homebrew, Xcode, git or admin password.
 set -euo pipefail
 
+if [ "$(uname -s)" != Darwin ]; then
+  echo "This installer is for macOS. On Linux, see the README (uv sync, then uv run yuja)."
+  exit 1
+fi
+
 fail() {
   echo
   echo "✗ Installation didn't finish: $1"

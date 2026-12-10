@@ -3,7 +3,7 @@
 A frame is sampled every few seconds and OCR'd; consecutive frames with the same
 text are merged into one slide. The result is used twice:
 
-* as the ASR ``context`` hint, so names such as "Karger" or "s-t min cut" come out right;
+* as the ASR ``context`` hint, so names and technical terms come out right;
 * in the Markdown transcript, where each slide's text is quoted at the moment it appeared.
 
 Only printed text is kept: low-confidence lines (instructor's pen annotations) and
@@ -84,7 +84,7 @@ def ocr(path: Path) -> list[Line]:
 
 @functools.cache
 def _known(word: str) -> bool:
-    """Does macOS's spell checker (which knows Markov, Karger, KKT, amortized...) accept this word?"""
+    """Does macOS's spell checker (which knows Markov, Mendel, KKT, amortized...) accept this word?"""
     try:
         import AppKit
 

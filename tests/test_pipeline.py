@@ -59,7 +59,7 @@ def test_transcribe_job_end_to_end_with_fake_engine(tmp_path, monkeypatch):
             "engine": "fake", "model": "org/fake-1"}
 
     monkeypatch.setattr(asr, "transcribe", fake)
-    course = Course(1, "BIOH1", "BIOH1-01", "2026 Fall", "Introduction to Biology", 0)
+    course = Course(1, "BIO 101", "BIO-101-01", "2026 Fall", "Introduction to Biology", 0)
     job = pipeline.Job(pipeline.Target(7, course=course), folder, name, mp4, "Lecture 3.1 Intro", "2026-01-01", "ok")
     prepared = pipeline.prepare(mp4, folder.work_dir(7))
     pipeline.transcribe_job(job, prepared, pipeline.Options(library=tmp_path / "lib"))
@@ -69,7 +69,7 @@ def test_transcribe_job_end_to_end_with_fake_engine(tmp_path, monkeypatch):
     assert folder.file(name, ".srt").exists() and folder.file(name, ".words.json").exists()
     assert '"generator": "yuja-offline' in folder.file(name, ".words.json").read_text()
     assert folder.entry(7)["transcript"] == "done" and not folder.work_dir(7).exists()
-    assert (folder.path / "_All lectures - BIOH1-01.md").exists()
+    assert (folder.path / "_All lectures - BIO-101-01.md").exists()
     assert "Subtitle" in media.run(["-i", str(mp4), "-f", "null", "-"], "read").stderr
 
 

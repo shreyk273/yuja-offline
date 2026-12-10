@@ -3,7 +3,7 @@
 Qwen3-ASR (and Whisper-like models) occasionally:
 
 * **echo the context prompt** on silent or ambiguous audio
-  (seen live: "BIOH1-01 Introduction to Biology" x11 during a class break);
+  (for example the course name, repeated many times during a class break);
 * **loop** on an n-gram until the token budget runs out;
 * **stop early** inside a chunk, silently dropping real speech.
 
@@ -45,7 +45,7 @@ class Region:
 
 
 def norm(word: str) -> str:
-    """One comparable token per spoken word: "BIOH1-01" -> "bioH101", "Karger's" -> "kargers"."""
+    """One comparable token per spoken word: "BIO-101-01" -> "bio10101", "Mendel's" -> "mendels"."""
     return _NON_ALNUM.sub("", word.lower())
 
 

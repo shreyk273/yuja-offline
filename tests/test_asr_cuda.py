@@ -74,21 +74,21 @@ def test_repair_pass_removes_context_echo():
     import numpy as np
 
     wav = _speechlike(70)
-    ctx = "BIOH1-01 Introduction to Biology"
+    ctx = "BIO-101-01 Introduction to Biology"
     model = _FakeModel()
     pieces = asr_cuda._decode(model, wav, 0.0, ctx, batch=4)
     words = [w for p in pieces for w in p.words]
-    assert any("Algorithms" in w.text for w in words)
+    assert any("Biology" in w.text for w in words)
     fixed, repairs = asr_cuda._repair(model, wav, words, pieces, ctx, 4, None)
-    echoed = [p for p in pieces if "Algorithms" in p.text]
+    echoed = [p for p in pieces if "Biology" in p.text]
     assert [r["reason"] for r in repairs] == ["echo"] * len(echoed)
-    assert not any("Algorithms" in w.text for w in fixed)
+    assert not any("Biology" in w.text for w in fixed)
     assert sum(w.text.strip(".,") == "contraction" for w in fixed) >= len(pieces)  # speech kept
 
 
 def test_echo_over_silence_is_dropped_not_redecoded():
     wav = _speechlike(60, silent_from=30)  # second half is a break in the lecture
-    ctx = "BIOH1-01 Introduction to Biology"
+    ctx = "BIO-101-01 Introduction to Biology"
     model = _FakeModel()
     pieces = asr_cuda._decode(model, wav, 0.0, ctx, batch=4)
     words = [w for p in pieces for w in p.words]
@@ -98,4 +98,4 @@ def test_echo_over_silence_is_dropped_not_redecoded():
     assert silent and all(r["words_after"] == 0 for r in silent)
     assert model.calls > calls  # the voiced region was re-decoded…
     assert all(not (r["start"] <= w.start < r["end"]) for r in silent for w in fixed)  # …the break was not
-    assert not any("Algorithms" in w.text for w in fixed)
+    assert not any("Biology" in w.text for w in fixed)

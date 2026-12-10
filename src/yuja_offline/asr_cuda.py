@@ -2,9 +2,9 @@
 
 It uses the same models as the Apple Silicon engine: Qwen3-ASR-1.7B for the text,
 Qwen3-ForcedAligner-0.6B for the word timestamps, and the same free-text *context*.
-That keeps transcripts from the Mac and the PC comparable.
+That keeps transcripts from both engines comparable.
 
-Two backends (RTX 4090, 95-minute lecture, Dec 2026):
+Two backends (measured on an RTX 4090 with a 95-minute lecture):
 
 * ``transformers`` (default): ~11 s model load + ~35 s per lecture, ~11 GB VRAM,
   identical output on every run. ``uv sync --extra cuda``.

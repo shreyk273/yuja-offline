@@ -117,7 +117,7 @@ def _norm(s: str) -> str:
 
 
 def _code_tokens(s: str) -> list[str]:
-    """"BIOH1-01" / "bioH1" / "BIOH1" -> ["cse", "201", ...]."""
+    """"BIO-101-01" / "bio 101" / "BIO101" -> ["bio", "101", ...]."""
     return re.findall(r"[a-z]+|\d+", s.lower())
 
 
@@ -244,12 +244,12 @@ class YuJa:
                     return c
         q, qt = _norm(query), _code_tokens(query)
         if not q:
-            raise YujaError("Tell me which course, e.g.  yuja get \"BIOH1\"")
+            raise YujaError("Tell me which course, e.g.  yuja get \"BIO 101\"")
         ranked = []
-        for c in courses:  # code tokens match (BIOH != BIOH1) > words in the title; then most recent
+        for c in courses:  # code tokens match (BIO 10 != BIO 101) > words in the title; then most recent
             ct, term = _code_tokens(c.code), _code_tokens(c.term)
             k = next((k for k in range(len(qt), 0, -1) if ct[:k] == qt[:k]), 0)
-            if ct and k and all(t in term for t in qt[k:]):  # e.g. "BIOH1 2025 Winter": code + term words
+            if ct and k and all(t in term for t in qt[k:]):  # e.g. "BIO 101 2025 Winter": code + term words
                 score = 3
             else:
                 score = 1 if q in _norm(f"{c.code} {c.name} {c.title}") else 0

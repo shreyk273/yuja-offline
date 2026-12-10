@@ -2,7 +2,7 @@ from yuja_offline.library import CourseFolder, safe_name, transcript_finished
 
 
 def test_safe_name():
-    assert safe_name('BIOH1 [2026 Fall] A/B: "C"?') == "BIOH1 [2026 Fall] A B C"
+    assert safe_name('BIO-101 [2026 Fall] A/B: "C"?') == "BIO-101 [2026 Fall] A B C"
     assert safe_name("../../etc/passwd") == "etc passwd"
     assert safe_name("-rf .hidden") == "rf .hidden"
     assert safe_name("Lecture‮gnp.exe") == "Lecture gnp.exe"  # bidi override removed
@@ -63,7 +63,7 @@ def test_digest_orders_by_posting_date(tmp_path):
         n = f.name(pid, f"L{pid}", date)
         f.file(n, ".md").write_text(f"# {n}\n\nbody {pid}\n")
         f.update(pid, transcript="done", posted=date)
-    [out] = f.write_digest("CSE/ECE 201")  # "/" in a course code must not create a sub-folder
+    [out] = f.write_digest("BIO/CHEM 101")  # "/" in a course code must not create a sub-folder
     text = out.read_text()
     assert out.parent == f.path and text.index("body 1") < text.index("body 2")
 

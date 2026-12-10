@@ -1,8 +1,8 @@
 [project]
 name = "yuja-offline"
 version = "1.0.0"
-description = "Download your YuJa lecture recordings for offline viewing and re-transcribe them locally with state-of-the-art open speech models."
-authors = [{ name = "Shreyansh" }]
+description = "Download your YuJa lecture recordings for offline viewing and re-transcribe them locally with open speech models."
+authors = [{ name = "Shreyansh Kaushik" }]
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -42,6 +42,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "numpy>=2",
     "pytest>=9.2.0",
 ]
 
@@ -51,8 +52,8 @@ testpaths = ["tests"]
 
 [tool.uv]
 # The Linux-only cuda/vllm extras pin transformers 4.57 (huggingface-hub < 1, numpy < 2.3). uv.lock is
-# shared by all platforms, and install.sh turns it into the Mac's version pins. Resolving each platform
-# on its own keeps the Mac on its tested, newer versions instead of letting the CUDA stack pull them down.
+# shared by all platforms, and install.sh turns it into macOS version pins. Resolving each platform
+# on its own keeps macOS on its tested, newer versions instead of letting the CUDA stack pull them down.
 environments = [
     "sys_platform == 'darwin'",
     "sys_platform == 'linux'",

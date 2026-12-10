@@ -74,6 +74,9 @@ def unavailable_reason() -> str:
         if int((platform.mac_ver()[0] or "0").split(".")[0]) < 14:
             return "Transcription needs macOS 14 (Sonoma) or newer; downloading still works."
         return "The speech engine isn't installed (e.g. after a macOS upgrade): run the installer again."
+    if sys.platform == "linux":
+        return ("No speech engine is installed. With an NVIDIA GPU, run:  uv sync --extra cuda. "
+                "Downloading still works.")
     return "No speech engine is installed on this computer; downloading still works."
 
 

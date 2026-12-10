@@ -1,6 +1,11 @@
 #!/bin/bash
 # Remove YuJa Offline from this Mac. Your downloaded lectures (Movies/YuJa) are never touched.
 set -u
+
+if [ "$(uname -s)" != Darwin ]; then
+  echo "This uninstaller is for macOS. On Linux, delete the cloned folder and ~/.local/share/yuja-offline."
+  exit 1
+fi
 APP="$HOME/Library/Application Support/yuja-offline"
 UV="$APP/uv/uv"
 [ -x "$UV" ] || UV="$(command -v uv || true)"
